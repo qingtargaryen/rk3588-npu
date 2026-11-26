@@ -51,6 +51,11 @@ add_executable(distributed_generate_demo
     src/tokenizer/tokenizer_adapter.cpp
 )
 
+add_executable(distributed_token_demo
+    tools/distributed_token_demo.cpp
+    src/network/rpc_client.cpp
+)
+
 target_compile_definitions(scheduler_cli PRIVATE
     SCHEDULER_REPO_ROOT="${RK3588_NPU_REPO_ROOT}"
 )
@@ -76,6 +81,13 @@ target_include_directories(distributed_generate_demo PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../common/include
 )
+
+target_include_directories(distributed_token_demo PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common/include
+)
+
+target_link_libraries(distributed_token_demo PRIVATE pthread)
 
 target_compile_definitions(distributed_generate_demo PRIVATE
     SCHEDULER_REPO_ROOT="${RK3588_NPU_REPO_ROOT}"

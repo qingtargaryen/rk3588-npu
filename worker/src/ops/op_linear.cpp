@@ -24,6 +24,13 @@ constexpr int kDefaultShardMinLargeDim = 4096;
 constexpr int64_t kAutotuneMinOps = 3000000LL;
 constexpr int64_t kAutotuneMaxOps = 50000000LL;
 
+// RK3588 rknn_matmul 单次 K 上限 10240（见 rknn_matmul_api.h）。
+// Qwen2.5-3B 的 down_proj K = intermediate_size = 11008，超过上限，
+// 需要按 K 拆成多段 matmul 再累加，见 SplitKNpuLinear。
+constexpr int kNpuMaxK = 10240;
+constexpr int kNpuKSplitAlign = 64;  // 分段起点按 64 对齐（fp16 要求 16 字节对齐）
+constexpr int kNpuKAlign = 8;
+
 struct CachedPlan {
     int K = 0;
     int N = 0;
@@ -386,6 +393,11 @@ LinearBackend tune_or_plan_backend(int K, int N, const uint16_t* weight_kn) {
     return selected;
 }
 
+// 定义在 AutoNpuLinear 之后（SplitKNpuLinear 内部复用 AutoNpuLinear）
+std::unique_ptr<ILinearOp> make_split_k_linear(LinearBackend backend,
+                                               int layer_idx,
+                                               const char* role);
+
 class AutoNpuLinear : public ILinearOp {
 public:
     AutoNpuLinear(LinearBackend requested_backend,
@@ -401,6 +413,18 @@ public:
 
     bool init(int K, int N, const uint16_t* weight_kn) override {
         destroy();
+
+        // K 超过 rknn_matmul 上限时，拆成多段 K 累加（Qwen2.5-3B down_proj: K=11008）
+        if (K > kNpuMaxK) {
+            std::unique_ptr<ILinearOp> split =
+                make_split_k_linear(requested_backend_, layer_idx_, role_.c_str());
+            if (split->init(K, N, weight_kn)) {
+                impl_ = std::move(split);
+                return true;
+            }
+            std::fprintf(stderr, "[LinearPlanner] split-K init failed K=%d N=%d\n", K, N);
+            return false;
+        }
 
         selected_ = (requested_backend_ == LinearBackend::NPU)
             ? tune_or_plan_backend(K, N, weight_kn)
@@ -469,6 +493,194 @@ private:
     std::string role_;
     std::unique_ptr<ILinearOp> impl_;
 };
+
+// ============================================================
+// SplitKNpuLinear: K 超过 rknn_matmul 上限（kNpuMaxK）时，按 K 维拆成
+// 多段 matmul，各段结果累加到同一个 [M, N] 输出。
+//
+// 主要用于 Qwen2.5-3B：intermediate_size=11008，down_proj 的 K=11008。
+// 每段都复用 AutoNpuLinear 的正常规划（单核/分片/INT8 选择）。
+// ============================================================
+class SplitKNpuLinear : public ILinearOp {
+public:
+    SplitKNpuLinear(LinearBackend backend, int layer_idx, const char* role)
+        : backend_(backend), layer_idx_(layer_idx), role_(role ? role : "") {}
+    ~SplitKNpuLinear() override { destroy(); }
+
+    SplitKNpuLinear(const SplitKNpuLinear&) = delete;
+    SplitKNpuLinear& operator=(const SplitKNpuLinear&) = delete;
+
+    bool init(int K, int N, const uint16_t* weight_kn) override {
+        destroy();
+        if (K <= kNpuMaxK || N <= 0 || !weight_kn) {
+            return false;
+        }
+
+        const int n_parts = (K + kNpuMaxK - 1) / kNpuMaxK;
+        int part_k = (K + n_parts - 1) / n_parts;
+        part_k = ((part_k + kNpuKSplitAlign - 1) / kNpuKSplitAlign) * kNpuKSplitAlign;
+
+        K_ = K;
+        N_ = N;
+        int off = 0;
+        for (int i = 0; i < n_parts; ++i) {
+            const int kj = (i + 1 == n_parts) ? (K - off) : part_k;
+            if (kj <= 0 || kj > kNpuMaxK || (kj % kNpuKAlign) != 0) {
+                std::fprintf(stderr, "[SplitK] bad split: K=%d N=%d part=%d/%d\n",
+                             K, N, i, n_parts);
+                destroy();
+                return false;
+            }
+            std::unique_ptr<ILinearOp> part(
+                new AutoNpuLinear(backend_, layer_idx_, role_.c_str()));
+            // weight_kn 是 [K, N] 行主序，第 i 段是行 [off, off+kj)
+            if (!part->init(kj, N, weight_kn + (size_t)off * (size_t)N)) {
+                std::fprintf(stderr, "[SplitK] part init failed: K=%d N=%d part=%d/%d\n",
+                             K, N, i, n_parts);
+                destroy();
+                return false;
+            }
+            parts_.push_back(std::move(part));
+            part_offsets_.push_back(off);
+            part_ks_.push_back(kj);
+            off += kj;
+        }
+        std::fprintf(stderr, "[SplitK] K=%d N=%d -> %d parts\n", K, N, n_parts);
+        return true;
+    }
+
+    bool forward(const uint16_t* input_f16, int M, uint16_t* output_f16) override {
+        if (!ready() || M <= 0 || !input_f16 || !output_f16) {
+            return false;
+        }
+        accum_.assign((size_t)M * N_, 0.0f);
+        if (!accumulate_parts_f16(input_f16, M, accum_.data())) {
+            return false;
+        }
+        for (size_t i = 0, n = (size_t)M * N_; i < n; ++i) {
+            output_f16[i] = f32_to_f16(accum_[i]);
+        }
+        return true;
+    }
+
+    bool forward_accumulate(const uint16_t* input_f16, int M, float* accum_f32) override {
+        if (!ready() || M <= 0 || !input_f16 || !accum_f32) {
+            return false;
+        }
+        return accumulate_parts_f16(input_f16, M, accum_f32);
+    }
+
+    bool forward_f32_accumulate(const float* input_f32, int M, float* accum_f32) override {
+        if (!ready() || M <= 0 || !input_f32 || !accum_f32) {
+            return false;
+        }
+        for (size_t i = 0; i < parts_.size(); ++i) {
+            const int kj = part_ks_[i];
+            const int off = part_offsets_[i];
+            slice_f32_.resize((size_t)M * kj);
+            for (int r = 0; r < M; ++r) {
+                std::memcpy(slice_f32_.data() + (size_t)r * kj,
+                            input_f32 + (size_t)r * K_ + off,
+                            (size_t)kj * sizeof(float));
+            }
+            if (parts_[i]->forward_f32_accumulate(slice_f32_.data(), M, accum_f32)) {
+                continue;
+            }
+            // 后端没有 f32 快路径：转成 f16 后走 f16 累加
+            slice_f16_.resize((size_t)M * kj);
+            for (size_t t = 0, n = (size_t)M * kj; t < n; ++t) {
+                slice_f16_[t] = f32_to_f16(slice_f32_[t]);
+            }
+            if (!accumulate_one(i, slice_f16_.data(), M, accum_f32)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool supports_batch(int M) const override {
+        if (parts_.empty()) {
+            return M == 1;
+        }
+        for (const auto& p : parts_) {
+            if (!p || !p->supports_batch(M)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void destroy() override {
+        for (auto& p : parts_) {
+            if (p) p->destroy();
+        }
+        parts_.clear();
+        part_offsets_.clear();
+        part_ks_.clear();
+        accum_.clear();
+        slice_f16_.clear();
+        slice_f32_.clear();
+        tmp_out_.clear();
+        K_ = 0;
+        N_ = 0;
+    }
+
+private:
+    bool ready() const {
+        return K_ > 0 && N_ > 0 && !parts_.empty();
+    }
+
+    bool accumulate_parts_f16(const uint16_t* input_f16, int M, float* accum_f32) {
+        for (size_t i = 0; i < parts_.size(); ++i) {
+            const int kj = part_ks_[i];
+            const int off = part_offsets_[i];
+            slice_f16_.resize((size_t)M * kj);
+            for (int r = 0; r < M; ++r) {
+                std::memcpy(slice_f16_.data() + (size_t)r * kj,
+                            input_f16 + (size_t)r * K_ + off,
+                            (size_t)kj * sizeof(uint16_t));
+            }
+            if (!accumulate_one(i, slice_f16_.data(), M, accum_f32)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool accumulate_one(size_t idx, const uint16_t* slice, int M, float* accum_f32) {
+        if (parts_[idx]->forward_accumulate(slice, M, accum_f32)) {
+            return true;
+        }
+        // 分片后端（ShardedNpuLinear）没有累加快路径：先算到临时缓冲再加
+        tmp_out_.resize((size_t)M * N_);
+        if (!parts_[idx]->forward(slice, M, tmp_out_.data())) {
+            return false;
+        }
+        for (size_t i = 0, n = (size_t)M * N_; i < n; ++i) {
+            accum_f32[i] += f16_to_f32(tmp_out_[i]);
+        }
+        return true;
+    }
+
+    LinearBackend backend_ = LinearBackend::NPU;
+    int layer_idx_ = -1;
+    std::string role_;
+    int K_ = 0;
+    int N_ = 0;
+    std::vector<std::unique_ptr<ILinearOp>> parts_;
+    std::vector<int> part_offsets_;
+    std::vector<int> part_ks_;
+    std::vector<uint16_t> slice_f16_;
+    std::vector<float> slice_f32_;
+    std::vector<uint16_t> tmp_out_;
+    std::vector<float> accum_;
+};
+
+std::unique_ptr<ILinearOp> make_split_k_linear(LinearBackend backend,
+                                               int layer_idx,
+                                               const char* role) {
+    return std::unique_ptr<ILinearOp>(new SplitKNpuLinear(backend, layer_idx, role));
+}
 
 }  // namespace
 

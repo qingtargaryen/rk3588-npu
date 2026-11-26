@@ -1,15 +1,32 @@
 #include "network/worker_service.h"
 
 #include <api/generation_config.h>
+#include <ops/op_cast.h>
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <sstream>
 #include <utility>
 #include <vector>
 
 namespace {
+
+const char* mode_to_cstr(WorkerService::RuntimeMode mode) {
+    switch (mode) {
+    case WorkerService::RuntimeMode::kFullModel:
+        return "full";
+    case WorkerService::RuntimeMode::kHead:
+        return "head";
+    case WorkerService::RuntimeMode::kStage:
+        return "stage";
+    case WorkerService::RuntimeMode::kTail:
+        return "tail";
+    default:
+        return "unknown";
+    }
+}
 
 GenerationConfig make_generation_config(const distributed::GenerationParameters& params) {
     GenerationConfig cfg;
@@ -53,6 +70,47 @@ std::string make_stage_brief(const distributed::StageForwardRequest& request) {
     return oss.str();
 }
 
+// 把协议里的 hidden tensor 统一转成 FP16，供 stage / tail 使用。
+bool decode_tensor_payload(const distributed::TensorPayload& tensor,
+                           std::vector<uint16_t>& input_f16,
+                           int& seq,
+                           int& hidden,
+                           std::string& error) {
+    if (tensor.shape.size() != 2) {
+        error = "input tensor must have shape [seq, hidden]";
+        return false;
+    }
+    seq = tensor.shape[0];
+    hidden = tensor.shape[1];
+    if (seq <= 0 || hidden <= 0) {
+        error = "invalid input tensor shape";
+        return false;
+    }
+
+    const size_t elements = static_cast<size_t>(seq) * static_cast<size_t>(hidden);
+    if (tensor.dtype == distributed::TensorDataType::kFloat16) {
+        if (tensor.bytes.size() != elements * sizeof(uint16_t)) {
+            error = "input bytes size does not match FP16 tensor shape";
+            return false;
+        }
+        input_f16.resize(elements);
+        std::memcpy(input_f16.data(), tensor.bytes.data(), tensor.bytes.size());
+    } else if (tensor.dtype == distributed::TensorDataType::kFloat32) {
+        if (tensor.bytes.size() != elements * sizeof(float)) {
+            error = "input bytes size does not match FP32 tensor shape";
+            return false;
+        }
+        input_f16.resize(elements);
+        op_f32_to_f16(reinterpret_cast<const float*>(tensor.bytes.data()),
+                      input_f16.data(),
+                      static_cast<int>(elements));
+    } else {
+        error = "input tensor dtype must be FP16 or FP32";
+        return false;
+    }
+    return true;
+}
+
 size_t common_prefix_len(const std::vector<int32_t>& lhs, const std::vector<int>& rhs) {
     const size_t limit = std::min(lhs.size(), rhs.size());
     size_t index = 0;
@@ -74,11 +132,35 @@ WorkerService::~WorkerService() {
 bool WorkerService::register_service(const std::string& address,
                                      int port,
                                      const std::string& model_dir) {
-    if (!engine_.load(model_dir)) {
+    return register_service(address, port, model_dir, ServiceConfig{});
+}
+
+bool WorkerService::register_service(const std::string& address,
+                                     int port,
+                                     const std::string& model_dir,
+                                     const ServiceConfig& service_cfg) {
+    service_cfg_ = service_cfg;
+
+    LLMEngine::PartitionConfig partition;
+    partition.layer_begin = service_cfg_.layer_begin;
+    partition.layer_end = service_cfg_.layer_end;
+    partition.include_embedding =
+        (service_cfg_.mode == RuntimeMode::kFullModel ||
+         service_cfg_.mode == RuntimeMode::kHead);
+    partition.include_final_norm_and_head =
+        (service_cfg_.mode == RuntimeMode::kFullModel ||
+         service_cfg_.mode == RuntimeMode::kTail);
+
+    if (!engine_.load(model_dir, service_cfg_.backend, partition)) {
         std::cerr << "[WorkerService] failed to load model: " << model_dir << std::endl;
         return false;
     }
     loaded_ = true;
+    std::printf("[WorkerService] mode=%s layers=[%d,%d) backend=%d\n",
+                mode_to_cstr(service_cfg_.mode),
+                service_cfg_.layer_begin,
+                service_cfg_.layer_end,
+                static_cast<int>(service_cfg_.backend));
     return rpc_server_.start(address, port, [this](const std::string& request, const ClientEndpoint& client) {
         return handle_request(request, client);
     });
@@ -161,14 +243,126 @@ distributed::GenerateTokensResponse WorkerService::handle_generate_tokens(
     return response;
 }
 
+distributed::TokensToHiddenResponse WorkerService::handle_tokens_to_hidden(
+    const distributed::TokensToHiddenRequest& request) {
+    distributed::TokensToHiddenResponse response;
+    response.context = request.context;
+
+    if (service_cfg_.mode != RuntimeMode::kHead ||
+        !engine_.supports_tokens_to_hidden()) {
+        response.status = distributed::StatusCode::kUnsupported;
+        response.message = "worker instance is not running in head mode";
+        return response;
+    }
+    if (request.input_token_ids.empty()) {
+        response.status = distributed::StatusCode::kError;
+        response.message = "input_token_ids is empty";
+        return response;
+    }
+
+    std::vector<uint16_t> output_f16;
+    std::string error;
+    if (!engine_.forward_tokens_to_hidden(
+            std::vector<int>(request.input_token_ids.begin(),
+                             request.input_token_ids.end()),
+            output_f16,
+            &error)) {
+        response.status = distributed::StatusCode::kError;
+        response.message = error.empty() ? "tokens_to_hidden failed" : error;
+        return response;
+    }
+
+    response.status = distributed::StatusCode::kOk;
+    response.output_tensor.dtype = distributed::TensorDataType::kFloat16;
+    response.output_tensor.shape = {
+        static_cast<int32_t>(request.input_token_ids.size()),
+        static_cast<int32_t>(engine_.hidden_size())
+    };
+    response.output_tensor.bytes.resize(output_f16.size() * sizeof(uint16_t));
+    std::memcpy(response.output_tensor.bytes.data(),
+                output_f16.data(),
+                response.output_tensor.bytes.size());
+    return response;
+}
+
 distributed::StageForwardResponse WorkerService::handle_stage_forward(
     const distributed::StageForwardRequest& request) {
     distributed::StageForwardResponse response;
     response.context = request.context;
-    response.status = distributed::StatusCode::kUnsupported;
-    response.message =
-        "current worker only supports single-node full-model generation; "
-        "stage forwarding is reserved for future multi-worker pipeline";
+
+    if (service_cfg_.mode != RuntimeMode::kStage ||
+        !engine_.supports_stage_forward()) {
+        response.status = distributed::StatusCode::kUnsupported;
+        response.message = "worker instance is not running in stage mode";
+        return response;
+    }
+
+    int seq = 0;
+    int hidden = 0;
+    std::vector<uint16_t> input_f16;
+    std::string error;
+    if (!decode_tensor_payload(request.input_tensor, input_f16, seq, hidden, error)) {
+        response.status = distributed::StatusCode::kError;
+        response.message = error;
+        return response;
+    }
+
+    std::vector<uint16_t> output_f16;
+    if (!engine_.forward_hidden_states(input_f16,
+                                       seq,
+                                       request.context.route.pos_base,
+                                       output_f16,
+                                       &error)) {
+        response.status = distributed::StatusCode::kError;
+        response.message = error.empty() ? "stage forward failed" : error;
+        return response;
+    }
+
+    response.status = distributed::StatusCode::kOk;
+    response.output_tensor.dtype = distributed::TensorDataType::kFloat16;
+    response.output_tensor.shape = request.input_tensor.shape;
+    response.output_tensor.bytes.resize(output_f16.size() * sizeof(uint16_t));
+    std::memcpy(response.output_tensor.bytes.data(),
+                output_f16.data(),
+                response.output_tensor.bytes.size());
+    return response;
+}
+
+distributed::HiddenToTokenResponse WorkerService::handle_hidden_to_token(
+    const distributed::HiddenToTokenRequest& request) {
+    distributed::HiddenToTokenResponse response;
+    response.context = request.context;
+
+    if (service_cfg_.mode != RuntimeMode::kTail ||
+        !engine_.supports_hidden_to_token()) {
+        response.status = distributed::StatusCode::kUnsupported;
+        response.message = "worker instance is not running in tail mode";
+        return response;
+    }
+
+    int seq = 0;
+    int hidden = 0;
+    std::vector<uint16_t> input_f16;
+    std::string error;
+    if (!decode_tensor_payload(request.input_tensor, input_f16, seq, hidden, error)) {
+        response.status = distributed::StatusCode::kError;
+        response.message = error;
+        return response;
+    }
+
+    int output_token_id = 0;
+    if (!engine_.forward_hidden_to_token(input_f16,
+                                         seq,
+                                         request.context.route.pos_base,
+                                         output_token_id,
+                                         &error)) {
+        response.status = distributed::StatusCode::kError;
+        response.message = error.empty() ? "hidden_to_token failed" : error;
+        return response;
+    }
+
+    response.status = distributed::StatusCode::kOk;
+    response.output_token_id = output_token_id;
     return response;
 }
 
@@ -227,6 +421,21 @@ std::string WorkerService::handle_request(const std::string& request,
         return "PONG";
     }
 
+    if (distributed::is_reset_cache_payload(request)) {
+        engine_.reset();
+        active_session_id_.clear();
+        cached_prompt_ids_.clear();
+        session_caches_.clear();
+        distributed::RequestContext context;
+        log_request_summary(client,
+                            "RESET_CACHE",
+                            context,
+                            distributed::StatusCode::kOk,
+                            std::chrono::duration<double, std::milli>(Clock::now() - start_time).count(),
+                            "message=cache-reset");
+        return "OK";
+    }
+
     distributed::GenerateTokensRequest generate_request;
     if (distributed::deserialize_generate_request(request, generate_request)) {
         const auto response = handle_generate_tokens(generate_request);
@@ -250,6 +459,20 @@ std::string WorkerService::handle_request(const std::string& request,
         return distributed::serialize_generate_response(response);
     }
 
+    distributed::TokensToHiddenRequest head_request;
+    if (distributed::deserialize_tokens_to_hidden_request(request, head_request)) {
+        const auto response = handle_tokens_to_hidden(head_request);
+        log_request_summary(client,
+                            "TOKENS_TO_HIDDEN",
+                            response.context,
+                            response.status,
+                            std::chrono::duration<double, std::milli>(Clock::now() - start_time).count(),
+                            response.status == distributed::StatusCode::kOk
+                                ? "input_tokens=" + std::to_string(head_request.input_token_ids.size())
+                                : response.message);
+        return distributed::serialize_tokens_to_hidden_response(response);
+    }
+
     distributed::StageForwardRequest stage_request;
     if (distributed::deserialize_stage_request(request, stage_request)) {
         const auto response = handle_stage_forward(stage_request);
@@ -264,6 +487,20 @@ std::string WorkerService::handle_request(const std::string& request,
                             std::chrono::duration<double, std::milli>(Clock::now() - start_time).count(),
                             extra.str());
         return distributed::serialize_stage_response(response);
+    }
+
+    distributed::HiddenToTokenRequest tail_request;
+    if (distributed::deserialize_hidden_to_token_request(request, tail_request)) {
+        const auto response = handle_hidden_to_token(tail_request);
+        log_request_summary(client,
+                            "HIDDEN_TO_TOKEN",
+                            response.context,
+                            response.status,
+                            std::chrono::duration<double, std::milli>(Clock::now() - start_time).count(),
+                            response.status == distributed::StatusCode::kOk
+                                ? "output_token_id=" + std::to_string(response.output_token_id)
+                                : response.message);
+        return distributed::serialize_hidden_to_token_response(response);
     }
 
     distributed::RequestContext context;

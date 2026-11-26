@@ -43,17 +43,19 @@ def main() -> int:
     )
     try:
         actor = ray.get_actor(args.actor_name, namespace=args.namespace)
-        result = ray.get(
-            actor.generate.remote(
-                input_ids=args.token_ids,
-                max_new_tokens=args.max_new_tokens,
-                repetition_window=args.repetition_window,
-                pipeline_mode=args.pipeline_mode,
-                reset_kv=not args.no_reset_kv,
-                request_id=args.request_id,
-                session_id=args.session_id,
-            )
+        kwargs = dict(
+            input_ids=args.token_ids,
+            max_new_tokens=args.max_new_tokens,
+            repetition_window=args.repetition_window,
+            reset_kv=not args.no_reset_kv,
+            request_id=args.request_id,
+            session_id=args.session_id,
         )
+        # pipeline_mode 只有分布式 pipeline actor 支持，
+        # FullModelWorkerActor.generate() 没有这个参数，未指定时不能传。
+        if args.pipeline_mode:
+            kwargs["pipeline_mode"] = args.pipeline_mode
+        result = ray.get(actor.generate.remote(**kwargs))
     except Exception as exc:
         print("STATUS ERR")
         print(f"ERROR {exc}")
