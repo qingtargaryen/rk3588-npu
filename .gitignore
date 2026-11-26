@@ -17,6 +17,10 @@ install/
 *.so.*
 *.d
 
+# RKNN SDK 运行库例外：随 SDK 一起入库，避免重新 clone / git clean 后无法链接
+# 版本须与 board 侧 NPU 驱动、rknn_server 对齐（当前 2.3.2）
+!worker/lib/rknpu2/runtime/Linux/librknn_api/aarch64/librknnrt.so
+
 # CMake
 CMakeCache.txt
 CMakeFiles/
@@ -57,3 +61,8 @@ Thumbs.db
 
 # Logs
 *.log
+
+# 本地模型权重 / 切片（体积大，不入库）
+models/qwen2.5-3b-instruct/
+models/qwen1.5b-instruct/shard-board*/
+.sysroot/
