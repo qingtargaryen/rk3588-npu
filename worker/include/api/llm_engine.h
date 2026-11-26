@@ -43,6 +43,10 @@ public:
     bool load(const std::string& model_dir,
               LinearBackend backend,
               const PartitionConfig& partition);
+    bool load(const std::string& model_dir,
+              LinearBackend backend,
+              const PartitionConfig& partition,
+              const Qwen2Config& config);
 
     // 主动释放 NPU 资源（信号处理 / 提前退出场景）
     void destroy();
@@ -71,6 +75,12 @@ public:
                                  int pos_base,
                                  int& output_token_id,
                                  std::string* error = nullptr);
+    bool forward_hidden_to_token_sampled(const std::vector<uint16_t>& input_f16,
+                                         int seq,
+                                         int pos_base,
+                                         const SamplingParams& params,
+                                         int& output_token_id,
+                                         std::string* error = nullptr);
     bool supports_tokens_to_hidden() const { return model_ && model_->can_tokens_to_hidden(); }
     bool supports_token_generation() const { return model_ && model_->can_generate_tokens(); }
     bool supports_stage_forward() const { return model_ && model_->can_forward_hidden(); }

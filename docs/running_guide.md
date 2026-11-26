@@ -69,7 +69,7 @@ Token IDs: [151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 151645, 151644,
    ./build-linux.sh
    ```
 
-2. 每次重新编译完将 `/worker/build/aarch64/install/` 下除.so的文件替换板子上 `/22_04_rootfs/root/matmul/worker_test/` 。
+2. 每次重新编译完将 `/worker/install/` 下的可执行文件（qwen2_demo、qwen2_chat、worker_rpc_server、rate_test.sh）替换板子上 `/root/matmul/worker_test/` 里的同名文件。该目录不会自动生成，首次部署需先 `mkdir -p /root/matmul/worker_test`。如果板子上找不到 `librknnrt.so`（`find / -name librknnrt.so`），把 `worker/install/librknnrt.so` 一起拷过去，并在运行时 `export LD_LIBRARY_PATH=/root/matmul/worker_test:$LD_LIBRARY_PATH`。
 
 3. 设置权限
    ```bash
@@ -433,7 +433,7 @@ cmake --build bindings/build -j4
 PYTHONPATH=bindings/python python3 - <<'PY'
 from runtime import create_engine
 engine = create_engine("pc")
-engine.load("models/qwen1.5b-instruct/Qwen2-1.5B-Instruct", "gpu")
+engine.load("models/qwen1.5b-instruct/Qwen2-1.5B-Instruct", "auto")
 result = engine.generate([151644, 8948, 198], max_new_tokens=4)
 print(result)
 engine.destroy()
@@ -451,7 +451,7 @@ RAY_memory_usage_threshold=0.99 \
 python3 ray_runtime/serve_worker.py \
   models/qwen1.5b-instruct/Qwen2-1.5B-Instruct \
   --target pc \
-  --device gpu \
+  --device cpu \
   --actor-name pc-full-model
 ```
 
@@ -521,3 +521,83 @@ PYTHONPATH=bindings/python python3 ray_runtime/single_worker_demo.py \
 ```
 
 它会启动临时 actor，跑完一次请求后退出。
+
+# 板端双卡分布式（rk3588）
+
+## 按模型名切换模型
+
+板 A（board1）的 chroot 里：
+
+```bash
+/root/start_ray.sh                 # 默认 Qwen2.5-3B
+/root/start_ray.sh Qwen1.5B        # 换 1.5B
+/root/start_ray.sh /abs/model_dir  # 任意目录
+```
+
+模型目录需要包含：
+
+| 文件 | 用途 | 需要放在哪块板 |
+| --- | --- | --- |
+| `model.safetensors` | 本板负责的那一段权重 | board1、board2 各自的目录 |
+| `config.json` | 结构参数（hidden_size / 层数 / heads / ...），actor 加载时读取 | 两块板 |
+| `rk3588_serve.json` | 切分方案（head/stage/tail 的层区间） | board1（board2 有也无害） |
+| `tokenizer.json` | 客户端编解码 | board1（`chat.py` 会自动找） |
+
+结构参数不再写死在 C++ 里：actor 启动时读 `<model_dir>/config.json`，
+通过 `config=` 传给引擎，同一份 `rk3588_engine.so` 能加载不同尺寸的 Qwen2 模型。
+
+`rk3588_serve.json` 示例（3B）：
+
+```json
+{
+  "head_end": 4,
+  "stage_ranges": [[4, 24]],
+  "tail_begin": 24,
+  "num_layers": 36,
+  "max_position": 16384
+}
+```
+
+优先级：命令行 `--head-end/--tail-begin` > `rk3588_serve.json` > 按层数的启发式规则。
+`max_position` 决定 KV cache 占用（默认截到 16384，可用环境变量
+`RK3588_MAX_POSITION` 调整），board 内存紧时优先调小它。
+
+客户端不用再传 tokenizer 路径：
+
+```bash
+cd /opt/rk3588-ray/ray_runtime
+export PYTHONPATH=/opt/rk3588-ray/python:/opt/rk3588-ray/ray_runtime
+/opt/ray-venv/bin/python chat.py
+```
+
+换模型后重新跑一次 `/root/start_ray.sh <模型名>` 即可，客户端不用改。
+
+## 随机采样
+
+默认是贪心（`temperature=0`，输出确定）。需要多样性时：
+
+```bash
+/opt/ray-venv/bin/python chat.py --temperature 0.8 --top-k 50 --top-p 0.95
+/opt/ray-venv/bin/python chat.py "写一句诗" --temperature 0.9 --seed 42
+/opt/ray-venv/bin/python chat_request.py "介绍一下杭州" --temperature 0.8 --top-k 50
+```
+
+参数说明：
+
+| 参数 | 含义 | 默认 |
+| --- | --- | --- |
+| `--temperature` | >0 启用采样，越大越随机；0 = 贪心 | 0 |
+| `--top-k` | 只在概率最高的 k 个 token 里采样，0 = 不限 | 0 |
+| `--top-p` | 累积概率截断（nucleus），1.0 = 不限 | 1.0 |
+| `--seed` | >=0 时同 seed+同 prompt 可复现；-1 每次随机 | -1 |
+
+实现位置：tail actor 的 C++ 侧（`Qwen2Model::forward_hidden_to_token_sampled`）。
+lm_head 输出完整词表（151936）后在本板内做 softmax / top-k / top-p，
+**不会把 logits 跨板传输**；greedy 仍走原来的 argmax 快路径。
+性能注意：
+
+- `--top-k 0`（默认）且 `--top-p 1.0`：纯 temperature 采样，走 O(n) 累积采样，不排序，
+  和贪心同速（约 410–425 ms/token）；
+- `--top-k 50` 这类有限 top-k：只做 partial_sort，代价约 +3–7 ms/token；
+- `--top-p < 1.0` 且不设 top-k：需要对整个 15 万词表排序，约 +40 ms/token。
+  建议同时给 `--top-k`（如 50），这样只对 top-k 候选排序，速度回到接近贪心。

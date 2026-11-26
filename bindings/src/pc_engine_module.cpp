@@ -16,6 +16,36 @@ namespace py = pybind11;
 
 namespace {
 
+// config.json 解析结果（Python 侧传 dict）；传 None 表示用编译期默认值。
+Qwen2Config parse_qwen2_config(const py::object& value) {
+    Qwen2Config cfg;
+    if (value.is_none()) {
+        return cfg;
+    }
+    const py::dict dict = value.cast<py::dict>();
+    auto get_int = [&dict](const char* key, int& out) {
+        if (dict.contains(key) && !dict[key].is_none()) {
+            out = py::cast<int>(dict[key]);
+        }
+    };
+    auto get_float = [&dict](const char* key, float& out) {
+        if (dict.contains(key) && !dict[key].is_none()) {
+            out = py::cast<float>(dict[key]);
+        }
+    };
+    get_int("hidden_size", cfg.hidden_size);
+    get_int("num_hidden_layers", cfg.num_hidden_layers);
+    get_int("num_attention_heads", cfg.num_attention_heads);
+    get_int("num_kv_heads", cfg.num_kv_heads);
+    get_int("head_dim", cfg.head_dim);
+    get_int("intermediate_size", cfg.intermediate_size);
+    get_int("vocab_size", cfg.vocab_size);
+    get_int("max_position", cfg.max_position);
+    get_float("rms_norm_eps", cfg.rms_norm_eps);
+    get_float("rope_theta", cfg.rope_theta);
+    return cfg;
+}
+
 class PyPcEngine {
 public:
     using KvState = LLMEngine::KvState;
@@ -27,16 +57,23 @@ public:
               int layer_begin = 0,
               int layer_end = -1,
               bool include_embedding = true,
-              bool include_final_norm_and_head = true) {
-        std::fprintf(stderr, "[bindings/pc_engine] load enter device=%s model_dir=%s\n",
-                     device.c_str(), model_dir.c_str());
+              bool include_final_norm_and_head = true,
+              const py::object& config = py::none()) {
+        const Qwen2Config cfg = parse_qwen2_config(config);
+        std::fprintf(stderr,
+                     "[bindings/pc_engine] load enter device=%s model_dir=%s "
+                     "hidden=%d layers=%d heads=%d/%d head_dim=%d inter=%d vocab=%d max_pos=%d\n",
+                     device.c_str(), model_dir.c_str(),
+                     cfg.hidden_size, cfg.num_hidden_layers,
+                     cfg.num_attention_heads, cfg.num_kv_heads, cfg.head_dim,
+                     cfg.intermediate_size, cfg.vocab_size, cfg.max_position);
         const ComputeDevice parsed = parse_compute_device(device);
         LLMEngine::PartitionConfig partition;
         partition.layer_begin = layer_begin;
         partition.layer_end = layer_end;
         partition.include_embedding = include_embedding;
         partition.include_final_norm_and_head = include_final_norm_and_head;
-        if (!engine_->load(model_dir, parsed, partition)) {
+        if (!engine_->load(model_dir, parsed, partition, cfg)) {
             throw std::runtime_error("failed to load worker-pc model");
         }
         std::fprintf(stderr, "[bindings/pc_engine] load leave\n");
@@ -87,6 +124,29 @@ public:
         std::string error;
         if (!engine_->forward_hidden_to_token(input_f16, seq, pos_base, token_id, &error)) {
             throw std::runtime_error(error.empty() ? "hidden_to_token failed" : error);
+        }
+        return token_id;
+    }
+
+    int hidden_to_token_sampled(const std::vector<uint16_t>& input_f16,
+                                int seq,
+                                int pos_base,
+                                float temperature,
+                                int top_k,
+                                float top_p,
+                                int64_t seed) {
+        SamplingParams params;
+        params.greedy = temperature <= 0.0f;
+        params.temperature = temperature;
+        params.top_k = top_k;
+        params.top_p = top_p;
+        params.seed = seed;
+        int token_id = 0;
+        std::string error;
+        if (!engine_->forward_hidden_to_token_sampled(
+                input_f16, seq, pos_base, params, token_id, &error)) {
+            throw std::runtime_error(
+                error.empty() ? "hidden_to_token_sampled failed" : error);
         }
         return token_id;
     }
@@ -150,7 +210,8 @@ PYBIND11_MODULE(pc_engine, m) {
              py::arg("layer_begin") = 0,
              py::arg("layer_end") = -1,
              py::arg("include_embedding") = true,
-             py::arg("include_final_norm_and_head") = true)
+             py::arg("include_final_norm_and_head") = true,
+             py::arg("config") = py::none())
         .def("reset", &PyPcEngine::reset)
         .def("destroy", &PyPcEngine::destroy)
         .def("snapshot_kv_state", &PyPcEngine::snapshot_kv_state)
@@ -158,6 +219,15 @@ PYBIND11_MODULE(pc_engine, m) {
         .def("tokens_to_hidden", &PyPcEngine::tokens_to_hidden)
         .def("hidden_forward", &PyPcEngine::hidden_forward)
         .def("hidden_to_token", &PyPcEngine::hidden_to_token)
+        .def("hidden_to_token_sampled",
+             &PyPcEngine::hidden_to_token_sampled,
+             py::arg("input_f16"),
+             py::arg("seq"),
+             py::arg("pos_base"),
+             py::arg("temperature") = 1.0f,
+             py::arg("top_k") = 0,
+             py::arg("top_p") = 1.0f,
+             py::arg("seed") = -1)
         .def("generate",
              &PyPcEngine::generate,
              py::arg("input_ids"),

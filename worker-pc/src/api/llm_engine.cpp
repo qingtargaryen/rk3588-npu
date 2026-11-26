@@ -51,6 +51,13 @@ bool LLMEngine::load(const std::string& model_dir, ComputeDevice device) {
 bool LLMEngine::load(const std::string& model_dir,
                      ComputeDevice device,
                      const PartitionConfig& partition) {
+    return load(model_dir, device, partition, Qwen2Config{});
+}
+
+bool LLMEngine::load(const std::string& model_dir,
+                     ComputeDevice device,
+                     const PartitionConfig& partition,
+                     const Qwen2Config& config) {
     const int64_t t0 = now_us();
     std::fprintf(stderr, "[worker-pc/LLMEngine] load begin model_dir=%s\n", model_dir.c_str());
     device_cfg_ = resolve_device_config(device);
@@ -64,7 +71,7 @@ bool LLMEngine::load(const std::string& model_dir,
                      compute_device_name(device_cfg_.resolved));
     }
 
-    const bool ok = model_->load(model_dir, device_cfg_.resolved, partition);
+    const bool ok = model_->load(model_dir, device_cfg_.resolved, partition, config);
     if (!ok) {
         model_->destroy();
         std::fprintf(stderr, "[worker-pc/LLMEngine] load failed elapsed_ms=%.2f\n",
@@ -214,6 +221,30 @@ bool LLMEngine::forward_hidden_to_token(const std::vector<uint16_t>& input_f16,
     try {
         if (!model_->forward_hidden_to_token(input_f16.data(), seq, pos_base, output_token_id)) {
             if (error) *error = "worker-pc hidden_to_token returned false";
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        if (error) *error = e.what();
+        model_->reset_kv_cache();
+        return false;
+    }
+}
+
+bool LLMEngine::forward_hidden_to_token_sampled(const std::vector<uint16_t>& input_f16,
+                                                int seq,
+                                                int pos_base,
+                                                const SamplingParams& params,
+                                                int& output_token_id,
+                                                std::string* error) {
+    if (!model_) {
+        if (error) *error = "worker-pc engine not initialized";
+        return false;
+    }
+    try {
+        if (!model_->forward_hidden_to_token_sampled(
+                input_f16.data(), seq, pos_base, params, output_token_id)) {
+            if (error) *error = "worker-pc hidden_to_token_sampled returned false";
             return false;
         }
         return true;

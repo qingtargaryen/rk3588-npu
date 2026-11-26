@@ -50,6 +50,15 @@ bool LLMEngine::load(const std::string& model_dir,
     return ok;
 }
 
+bool LLMEngine::load(const std::string& model_dir,
+                     LinearBackend backend,
+                     const PartitionConfig& partition,
+                     const Qwen2Config& config) {
+    bool ok = model_->load(model_dir, backend, partition, config);
+    if (!ok) model_->destroy();
+    return ok;
+}
+
 void LLMEngine::destroy() {
     if (model_) model_->destroy();
 }
@@ -182,6 +191,30 @@ bool LLMEngine::forward_hidden_to_token(const std::vector<uint16_t>& input_f16,
     try {
         if (!model_->forward_hidden_to_token(input_f16.data(), seq, pos_base, output_token_id)) {
             if (error) *error = "rk3588 hidden_to_token returned false";
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        if (error) *error = e.what();
+        model_->reset_kv_cache();
+        return false;
+    }
+}
+
+bool LLMEngine::forward_hidden_to_token_sampled(const std::vector<uint16_t>& input_f16,
+                                                int seq,
+                                                int pos_base,
+                                                const SamplingParams& params,
+                                                int& output_token_id,
+                                                std::string* error) {
+    if (!model_) {
+        if (error) *error = "rk3588 engine not initialized";
+        return false;
+    }
+    try {
+        if (!model_->forward_hidden_to_token_sampled(
+                input_f16.data(), seq, pos_base, params, output_token_id)) {
+            if (error) *error = "rk3588 hidden_to_token_sampled returned false";
             return false;
         }
         return true;

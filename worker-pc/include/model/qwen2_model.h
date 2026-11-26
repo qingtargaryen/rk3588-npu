@@ -1,5 +1,6 @@
 #pragma once
 
+#include "api/generation_config.h"
 #include "backend/device_type.h"
 #include "backend/gpu_kv_cache.h"
 #include "core/model_config.h"
@@ -44,6 +45,11 @@ public:
     bool load(const std::string& model_dir,
               ComputeDevice device,
               const PartitionConfig& partition);
+    // 带结构参数的加载（来自 model_dir/config.json），同一份二进制可加载不同尺寸模型
+    bool load(const std::string& model_dir,
+              ComputeDevice device,
+              const PartitionConfig& partition,
+              const Qwen2Config& config);
 
     void destroy();
     void reset_kv_cache();
@@ -60,6 +66,11 @@ public:
                                  int seq,
                                  int pos_base,
                                  int& output_token_id);
+    bool forward_hidden_to_token_sampled(const uint16_t* input_f16,
+                                         int seq,
+                                         int pos_base,
+                                         const SamplingParams& params,
+                                         int& output_token_id);
 
     bool can_generate_tokens() const {
         return partition_.include_embedding && partition_.include_final_norm_and_head;

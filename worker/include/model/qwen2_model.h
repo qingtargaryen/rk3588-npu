@@ -1,4 +1,5 @@
 #pragma once
+#include "api/generation_config.h"
 #include "core/model_config.h"
 #include "model/transformer_layer.h"
 #include "model/kv_cache.h"
@@ -45,6 +46,12 @@ public:
     bool load(const std::string& model_dir,
               LinearBackend backend,
               const PartitionConfig& partition);
+    // 带结构参数的加载：参数来自 model_dir/config.json（上层 Python 解析后传入），
+    // 这样同一份二进制可以加载不同尺寸的 Qwen2 模型，无需改代码重编译。
+    bool load(const std::string& model_dir,
+              LinearBackend backend,
+              const PartitionConfig& partition,
+              const Qwen2Config& config);
 
     // 主动释放所有 NPU handle（析构前也会自动调用）
     void destroy();
@@ -67,6 +74,13 @@ public:
                                  int seq,
                                  int pos_base,
                                  int& output_token_id);
+    // 采样版：lm_head 输出完整词表分布后按 temperature/top_k/top_p 采样。
+    // greedy 时等价于 forward_hidden_to_token。
+    bool forward_hidden_to_token_sampled(const uint16_t* input_f16,
+                                         int seq,
+                                         int pos_base,
+                                         const SamplingParams& params,
+                                         int& output_token_id);
 
     bool can_generate_tokens() const {
         return partition_.include_embedding && partition_.include_final_norm_and_head;
@@ -113,6 +127,8 @@ private:
     std::vector<std::unique_ptr<TransformerLayer>>  layers_;
     std::vector<float>                              norm_weight_;   // [hidden]
     std::unique_ptr<ILinearOp>                      lm_head_;       // [hidden, vocab]
+    std::vector<uint16_t>                           lm_logits_f16_; // 采样路径的完整词表输出
+    std::vector<float>                              lm_logits_f32_;
 
     KVCache kv_cache_;
     ForwardScratch scratch_;

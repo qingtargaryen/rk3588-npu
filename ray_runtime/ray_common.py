@@ -50,7 +50,9 @@ def add_runtime_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     return parser
 
 
-def init_ray(address: str | None, namespace: str, object_store_memory_mb: int = DEFAULT_OBJECT_STORE_MEMORY_MB) -> None:
+def init_ray(address: str | None, namespace: str,
+             object_store_memory_mb: int = DEFAULT_OBJECT_STORE_MEMORY_MB,
+             logging_level: int | None = None) -> None:
     runtime_env: dict = {}
     env_vars: dict[str, str] = {}
     for key in ("PYTHONPATH", "LD_LIBRARY_PATH", "PATH"):
@@ -65,6 +67,9 @@ def init_ray(address: str | None, namespace: str, object_store_memory_mb: int = 
         "log_to_driver": True,
         "runtime_env": runtime_env,
     }
+    if logging_level is not None:
+        # 客户端要干净输出时（比如连续对话只打印回答）把 Ray 的 INFO 压掉
+        kwargs["logging_level"] = logging_level
     if address:
         kwargs["address"] = address
     else:

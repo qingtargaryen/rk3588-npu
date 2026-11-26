@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <sys/time.h>
@@ -20,6 +22,102 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+
+// ============================================================
+// 采样：在完整词表 logits 上做 temperature / top-k / top-p
+//   greedy（temperature<=0）时退化为 argmax，和旧路径结果一致。
+//   seed>=0 时用 (seed, 位置) 重新播种，保证同 seed 可复现。
+// ============================================================
+static int sample_token_from_logits(const float* logits, int n,
+                                    const SamplingParams& params, int pos_base) {
+    if (!logits || n <= 0) return -1;
+    if (params.temperature <= 0.0f) {
+        int best = 0;
+        float best_val = logits[0];
+        for (int i = 1; i < n; ++i) {
+            if (logits[i] > best_val) {
+                best_val = logits[i];
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    const float inv_t = 1.0f / params.temperature;
+
+    // 纯 temperature 采样（top_k=0 且 top_p=1）：不需要排序，
+    // 两遍 O(n)（求 max/sum + 累积采样），避免每 token 对 15 万维全排序。
+    if ((params.top_k <= 0 || params.top_k >= n) && params.top_p >= 1.0f) {
+        float max_logit = logits[0];
+        for (int i = 1; i < n; ++i) {
+            if (logits[i] > max_logit) max_logit = logits[i];
+        }
+        std::vector<double> weights(static_cast<size_t>(n));
+        double total = 0.0;
+        for (int i = 0; i < n; ++i) {
+            weights[static_cast<size_t>(i)] =
+                std::exp(static_cast<double>(logits[i] * inv_t - max_logit));
+            total += weights[static_cast<size_t>(i)];
+        }
+        static thread_local std::mt19937_64 rng_full(std::random_device{}());
+        if (params.seed >= 0) {
+            rng_full.seed(static_cast<uint64_t>(params.seed) * 1000003ull +
+                          static_cast<uint64_t>(pos_base));
+        }
+        std::uniform_real_distribution<double> uniform(0.0, total);
+        const double target = uniform(rng_full);
+        double cum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            cum += weights[static_cast<size_t>(i)];
+            if (target <= cum) return i;
+        }
+        return n - 1;
+    }
+
+    std::vector<int> indices(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) indices[static_cast<size_t>(i)] = i;
+    auto by_logit_desc = [logits](int a, int b) { return logits[a] > logits[b]; };
+
+    // top-k：0 表示全部候选
+    if (params.top_k > 0 && params.top_k < n) {
+        std::partial_sort(indices.begin(), indices.begin() + params.top_k,
+                          indices.end(), by_logit_desc);
+        indices.resize(static_cast<size_t>(params.top_k));
+    } else {
+        std::sort(indices.begin(), indices.end(), by_logit_desc);
+    }
+
+    // softmax（排序后只需一次 max）
+    std::vector<double> probs(indices.size());
+    const float max_score = logits[indices.front()] * inv_t;
+    double sum = 0.0;
+    for (size_t i = 0; i < indices.size(); ++i) {
+        probs[i] = std::exp(static_cast<double>(logits[indices[i]] * inv_t - max_score));
+        sum += probs[i];
+    }
+
+    // top-p：从高到低累计，至少保留 1 个
+    size_t keep = probs.size();
+    if (params.top_p > 0.0f && params.top_p < 1.0f) {
+        double cum = 0.0;
+        keep = 0;
+        while (keep < probs.size()) {
+            cum += probs[keep];
+            ++keep;
+            if (cum >= params.top_p * sum) break;
+        }
+        if (keep == 0) keep = 1;
+    }
+    probs.resize(keep);
+
+    static thread_local std::mt19937_64 rng(std::random_device{}());
+    if (params.seed >= 0) {
+        rng.seed(static_cast<uint64_t>(params.seed) * 1000003ull +
+                 static_cast<uint64_t>(pos_base));
+    }
+    std::discrete_distribution<int> dist(probs.begin(), probs.end());
+    return indices[static_cast<size_t>(dist(rng))];
+}
 
 // ============================================================
 // 辅助：创建并初始化一个 Linear（抽象后端）
@@ -533,6 +631,16 @@ void Qwen2Model::ensure_rope_cache(int required_positions) {
 // ============================================================
 bool Qwen2Model::load(const std::string& model_dir,
                       LinearBackend backend,
+                      const PartitionConfig& partition,
+                      const Qwen2Config& config) {
+    // 先覆盖结构参数，再走原有加载流程；destroy() 不会清 config_，
+    // 所以同一进程里换模型再 load 也是安全的。
+    config_ = config;
+    return load(model_dir, backend, partition);
+}
+
+bool Qwen2Model::load(const std::string& model_dir,
+                      LinearBackend backend,
                       const PartitionConfig& partition) {
     destroy();
     partition_ = partition;
@@ -567,6 +675,20 @@ bool Qwen2Model::load(const std::string& model_dir,
         if (partition_.include_embedding) {
             std::printf("[load] embed_tokens...\n");
             embed_tokens_ = load_tensor_f16(sf_path, meta.at("model.embed_tokens.weight"));
+        }
+
+        // ---- final norm + lm_head ----
+        // 注意顺序：lm_head 的 B 是 622MB 量级的大块 dma 分配，放在最前面加载，
+        // 此时进程内存最充足。3B 在 board1（Ray 头节点 + head actor 已驻留）上
+        // 若放在层加载之后分配，会因内存吃紧直接失败。
+        if (partition_.include_final_norm_and_head) {
+            norm_weight_ = load_tensor_f32(sf_path, meta.at("model.norm.weight"));
+
+            // ---- lm_head（tied weights，复用 embed_tokens 的转置 = [H, V]）----
+            LinearBackend lm_head_backend = select_lm_head_backend();
+            std::printf("[load] lm_head (%s)...\n", linear_backend_name(lm_head_backend));
+            if (!init_linear(lm_head_, lm_head_backend, sf_path, meta, "model.embed_tokens.weight", H, V, -1, "lm_head"))
+                return fail();
         }
 
         // ---- 每层 ----
@@ -617,17 +739,6 @@ bool Qwen2Model::load(const std::string& model_dir,
             layers_[static_cast<size_t>(i - layer_begin)] = std::move(L);
         }
         std::printf("\n[load] 所有层加载完毕\n");
-
-        // ---- final norm ----
-        if (partition_.include_final_norm_and_head) {
-            norm_weight_ = load_tensor_f32(sf_path, meta.at("model.norm.weight"));
-
-            // ---- lm_head（tied weights，复用 embed_tokens 的转置 = [H, V]）----
-            LinearBackend lm_head_backend = select_lm_head_backend();
-            std::printf("[load] lm_head (%s)...\n", linear_backend_name(lm_head_backend));
-            if (!init_linear(lm_head_, lm_head_backend, sf_path, meta, "model.embed_tokens.weight", H, V, -1, "lm_head"))
-                return fail();
-        }
 
         // ---- KV Cache ----
         kv_cache_.init(static_cast<int>(layers_.size()), c.max_position, kvd);
@@ -731,6 +842,59 @@ bool Qwen2Model::forward_hidden_to_token(const uint16_t* input_f16,
         return false;
     }
 
+    kv_cache_.set_cur_pos(total_len);
+    return true;
+}
+
+bool Qwen2Model::forward_hidden_to_token_sampled(const uint16_t* input_f16,
+                                                 int seq,
+                                                 int pos_base,
+                                                 const SamplingParams& params,
+                                                 int& output_token_id) {
+    if (!input_f16 || seq <= 0 || !can_hidden_to_token()) {
+        return false;
+    }
+
+    const auto& c = config_;
+    const int H = c.hidden_size;
+    const int V = c.vocab_size;
+    const int total_len = pos_base + seq;
+    if (total_len > kv_cache_.capacity() || V <= 0) {
+        return false;
+    }
+
+    scratch_.hidden.resize(static_cast<size_t>(seq) * H);
+    for (int i = 0; i < seq * H; ++i) {
+        scratch_.hidden[static_cast<size_t>(i)] = f16_to_f32(input_f16[static_cast<size_t>(i)]);
+    }
+
+    execute_loaded_layers(scratch_.hidden.data(), seq, pos_base);
+    scratch_.last.resize(H);
+    scratch_.lm_in.resize(H);
+    op_rmsnorm(scratch_.hidden.data() + static_cast<size_t>(seq - 1) * H,
+               norm_weight_.data(),
+               scratch_.last.data(),
+               1, H, c.rms_norm_eps);
+    op_f32_to_f16(scratch_.last.data(), scratch_.lm_in.data(), H);
+
+    // 采样需要完整词表分布：lm_head 输出 [1, V] 再转到 float。
+    // 比 argmax 快路径多一次 V*2 字节拷贝 + 转换（151936 词表约 0.3MB），
+    // 耗时毫秒级，且不跨板传输。
+    lm_logits_f16_.resize(static_cast<size_t>(V));
+    if (!lm_head_ ||
+        !lm_head_->forward(scratch_.lm_in.data(), 1, lm_logits_f16_.data())) {
+        return false;
+    }
+    lm_logits_f32_.resize(static_cast<size_t>(V));
+    for (int i = 0; i < V; ++i) {
+        lm_logits_f32_[static_cast<size_t>(i)] = f16_to_f32(lm_logits_f16_[static_cast<size_t>(i)]);
+    }
+
+    const int token = sample_token_from_logits(lm_logits_f32_.data(), V, params, pos_base);
+    if (token < 0) {
+        return false;
+    }
+    output_token_id = token;
     kv_cache_.set_cur_pos(total_len);
     return true;
 }

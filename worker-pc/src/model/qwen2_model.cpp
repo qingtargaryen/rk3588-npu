@@ -13,10 +13,91 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 
 namespace {
+
+// 采样：temperature / top-k / top-p（与 rk3588 实现保持一致）
+int sample_token_f16(const std::vector<uint16_t>& logits_f16,
+                     const SamplingParams& params, int pos_base) {
+    const int n = static_cast<int>(logits_f16.size());
+    if (n <= 0) return -1;
+    std::vector<float> logits(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) logits[static_cast<size_t>(i)] = f16_to_f32(logits_f16[static_cast<size_t>(i)]);
+    if (params.temperature <= 0.0f) {
+        int best = 0;
+        for (int i = 1; i < n; ++i) if (logits[i] > logits[best]) best = i;
+        return best;
+    }
+    const float inv_t = 1.0f / params.temperature;
+
+    // 纯 temperature 采样（无 top_k / top_p）：O(n) 累积采样，不排序
+    if ((params.top_k <= 0 || params.top_k >= n) && params.top_p >= 1.0f) {
+        float max_logit = logits[0];
+        for (int i = 1; i < n; ++i) {
+            if (logits[i] > max_logit) max_logit = logits[i];
+        }
+        std::vector<double> weights(static_cast<size_t>(n));
+        double total = 0.0;
+        for (int i = 0; i < n; ++i) {
+            weights[static_cast<size_t>(i)] =
+                std::exp(static_cast<double>(logits[i] * inv_t - max_logit));
+            total += weights[static_cast<size_t>(i)];
+        }
+        static thread_local std::mt19937_64 rng_full(std::random_device{}());
+        if (params.seed >= 0) {
+            rng_full.seed(static_cast<uint64_t>(params.seed) * 1000003ull +
+                          static_cast<uint64_t>(pos_base));
+        }
+        std::uniform_real_distribution<double> uniform(0.0, total);
+        const double target = uniform(rng_full);
+        double cum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            cum += weights[static_cast<size_t>(i)];
+            if (target <= cum) return i;
+        }
+        return n - 1;
+    }
+
+    std::vector<int> indices(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) indices[static_cast<size_t>(i)] = i;
+    auto by_logit_desc = [&logits](int a, int b) { return logits[a] > logits[b]; };
+    if (params.top_k > 0 && params.top_k < n) {
+        std::partial_sort(indices.begin(), indices.begin() + params.top_k,
+                          indices.end(), by_logit_desc);
+        indices.resize(static_cast<size_t>(params.top_k));
+    } else {
+        std::sort(indices.begin(), indices.end(), by_logit_desc);
+    }
+    std::vector<double> probs(indices.size());
+    const float max_score = logits[indices.front()] * inv_t;
+    double sum = 0.0;
+    for (size_t i = 0; i < indices.size(); ++i) {
+        probs[i] = std::exp(static_cast<double>(logits[indices[i]] * inv_t - max_score));
+        sum += probs[i];
+    }
+    size_t keep = probs.size();
+    if (params.top_p > 0.0f && params.top_p < 1.0f) {
+        double cum = 0.0;
+        keep = 0;
+        while (keep < probs.size()) {
+            cum += probs[keep];
+            ++keep;
+            if (cum >= params.top_p * sum) break;
+        }
+        if (keep == 0) keep = 1;
+    }
+    probs.resize(keep);
+    static thread_local std::mt19937_64 rng(std::random_device{}());
+    if (params.seed >= 0) {
+        rng.seed(static_cast<uint64_t>(params.seed) * 1000003ull +
+                 static_cast<uint64_t>(pos_base));
+    }
+    std::discrete_distribution<int> dist(probs.begin(), probs.end());
+    return indices[static_cast<size_t>(dist(rng))];
+}
 
 bool init_linear(std::unique_ptr<ILinearOp>& linear,
                  ComputeDevice device,
@@ -91,6 +172,14 @@ void Qwen2Model::destroy() {
     gpu_kv_cache_.destroy();
     scratch_ = ForwardScratch{};
     partition_ = PartitionConfig{};
+}
+
+bool Qwen2Model::load(const std::string& model_dir,
+                      ComputeDevice device,
+                      const PartitionConfig& partition,
+                      const Qwen2Config& config) {
+    config_ = config;
+    return load(model_dir, device, partition);
 }
 
 bool Qwen2Model::load(const std::string& model_dir,
@@ -539,5 +628,45 @@ bool Qwen2Model::forward_hidden_to_token(const uint16_t* input_f16,
 
     kv_cache_.set_cur_pos(total_len);
     output_token_id = argmax_f16(scratch_.lm_out);
+    return true;
+}
+
+bool Qwen2Model::forward_hidden_to_token_sampled(const uint16_t* input_f16,
+                                                 int seq,
+                                                 int pos_base,
+                                                 const SamplingParams& params,
+                                                 int& output_token_id) {
+    if (!input_f16 || seq <= 0 || !can_hidden_to_token()) {
+        return false;
+    }
+
+    const auto& c = config_;
+    const int H = c.hidden_size;
+    const int total_len = pos_base + seq;
+    if (total_len > kv_cache_.capacity()) {
+        return false;
+    }
+
+    ensure_scratch(seq);
+    for (int i = 0; i < seq * H; ++i) {
+        scratch_.hidden[static_cast<size_t>(i)] = f16_to_f32(input_f16[static_cast<size_t>(i)]);
+    }
+
+    execute_loaded_layers(scratch_.hidden.data(), seq, pos_base);
+    op_rmsnorm(scratch_.hidden.data() + static_cast<size_t>(seq - 1) * H,
+               norm_weight_.data(),
+               scratch_.last.data(),
+               1, H, c.rms_norm_eps);
+    op_f32_to_f16(scratch_.last.data(), scratch_.lm_in.data(), H);
+    if (!lm_head_ || !lm_head_->forward(scratch_.lm_in.data(), 1, scratch_.lm_out.data())) {
+        return false;
+    }
+
+    const int token = sample_token_f16(scratch_.lm_out, params, pos_base);
+    if (token < 0) {
+        return false;
+    }
+    output_token_id = token;
+    kv_cache_.set_cur_pos(total_len);
     return true;
 }

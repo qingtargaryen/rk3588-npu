@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <vector>
 
 // ============================================================
@@ -6,9 +7,19 @@
 //   目前贪心为主，预留后续扩展（temperature / top_k / top_p）
 // ============================================================
 
+// 采样参数（greedy=false 时生效）。默认 greedy，和旧行为一致。
+struct SamplingParams {
+    bool  greedy      = true;    // true = argmax
+    float temperature = 1.0f;    // <=0 也表示 greedy
+    int   top_k       = 0;       // 0 = 不限制
+    float top_p       = 1.0f;    // 1.0 = 不限制
+    int64_t seed      = -1;      // >=0 时按 (seed, 位置) 确定性采样
+};
+
 struct GenerationConfig {
     int  max_new_tokens = 10;
     bool greedy         = true;
+    SamplingParams sampling;
 
     // 停止 token id（遇到即停止）
     // Qwen2 默认：151645 = <|im_end|>，151643 = <|endoftext|>
