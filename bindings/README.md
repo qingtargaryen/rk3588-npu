@@ -1,70 +1,49 @@
 # bindings
 
-`bindings/` 负责 Python 与 C++ 推理执行器之间的桥接。
-
-设计目标：
-
-- 不把 Python 逻辑混入 `worker/` 或 `worker-pc/`
-- 对 Ray 层暴露统一接口
-- 为后续 `pc` / `rk3588-` 两套底层实现保留扩展空间
-
-当前状态：
-
-- 已实现 `worker-pc` 的 pybind11 模块：`pc_engine`
-- 统一 Python 工厂接口：`runtime.create_engine(target=...)`
-- 已补 `rk3588` 模块骨架：`rk3588_engine`
-- `rk3588` 版本需要在板端或对应 aarch64 交叉环境中实际编译验证
-
-## 目录
+Python ↔ C++ 推理执行器的桥接。对上层暴露统一接口，不把 Python 逻辑放进 `worker/` 或 `worker-pc/`。
 
 ```text
-bindings/
-├── CMakeLists.txt
-├── python/runtime/
-│   ├── __init__.py
-│   └── engine.py
-└── src/
-    ├── pc_engine_module.cpp
-    └── rk3588_engine_module.cpp
-```
+bindings/python/runtime/
+├── __init__.py        create_engine / GenerateResult
+└── engine.py          统一适配器（load / generate / 分段接口 / KV 快照）
 
-## 构建前提
-
-- Python 开发头文件
-- `pybind11`
-
-安装 `pybind11`：
-
-```bash
-pip install pybind11
+bindings/src/
+├── pc_engine_module.cpp       → pc_engine*.so
+└── rk3588_engine_module.cpp   → rk3588_engine.so
 ```
 
 ## 构建
 
 ```bash
+# PC
 cmake -S bindings -B bindings/build
 cmake --build bindings/build -j4
+
+# rk3588（交叉）
+cmake -S bindings -B bindings/build-rk3588 \
+  -DBUILD_PC_PYTHON=OFF -DBUILD_RK3588_PYTHON=ON ...
 ```
 
-默认只构建 `pc_engine`。
+完整参数与手工交叉编译命令见 [../docs/04-deploy.md](../docs/04-deploy.md)。
 
-如果要构建 `rk3588_engine`，需要额外启用：
+## 接口
 
-```bash
-cmake -S bindings -B bindings/build-rk3588 -DBUILD_RK3588_PYTHON=ON
-cmake --build bindings/build-rk3588 -j4
+```python
+from runtime import create_engine
+
+engine = create_engine("pc")        # 或 "rk3588"
+engine.load(model_dir, device="cpu", layer_begin=0, layer_end=-1,
+            include_embedding=True, include_final_norm_and_head=True, config=None)
+engine.generate(input_ids, max_new_tokens=...)
+engine.tokens_to_hidden(ids)
+engine.hidden_forward(hidden_f16, seq, pos_base)
+engine.hidden_to_token(hidden_f16, seq, pos_base)
+engine.destroy()
 ```
 
-注意：
+`device` 语义：
 
-- `rk3588_engine` 依赖 `worker/` 下的 RKNN/NPU 代码
-- 一般应在板端环境或 aarch64 交叉编译环境中构建
-- `pc_engine` 和 `rk3588_engine` 的 `device` 语义不同
-  - `pc`：`cpu` / `gpu` / `auto`
-  - `rk3588`：`npu` / `cpu` / `npu_single` / `npu_sharded` / `auto`
+- `pc`：`cpu` / `gpu` / `auto`
+- `rk3588`：`npu` / `auto` / `single` / `sharded` / `npu_single` / `npu_sharded`
 
-生成的 Python 模块会输出到：
-
-```text
-bindings/python/runtime/
-```
+内核结构见 [../docs/02-architecture.md](../docs/02-architecture.md)。

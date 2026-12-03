@@ -5,6 +5,23 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <sys/time.h>
+
+static int64_t probe_now_us() {
+    timeval tv{};
+    gettimeofday(&tv, nullptr);
+    return (int64_t)tv.tv_sec * 1000000 + tv.tv_usec;
+}
+
+// 测一次 rknn_matmul_run 的固定开销（不含建图/拷贝）
+static void bench_matmul_run(rknn_matmul_ctx ctx, const char* tag, int iters = 2000) {
+    for (int i = 0; i < 50; ++i) rknn_matmul_run(ctx);
+    const int64_t t0 = probe_now_us();
+    for (int i = 0; i < iters; ++i) rknn_matmul_run(ctx);
+    const int64_t dt = probe_now_us() - t0;
+    std::printf("[bench] %s avg_run_us=%.2f iters=%d\n",
+                tag, (double)dt / (double)iters, iters);
+}
 
 static int8_t i4_value(int v) {
     v = std::max(-7, std::min(7, v));
@@ -95,6 +112,7 @@ static bool run_probe(rknn_matmul_type type) {
         std::printf("run failed: %d\n", ret);
         return false;
     }
+    bench_matmul_run(ctx, get_matmul_type_string(type));
 
     std::printf("%s sizes A=%u B=%u C=%u Ctype=%d\n",
                 get_matmul_type_string(type), attr.A.size, attr.B.size, attr.C.size, attr.C.type);
@@ -182,6 +200,7 @@ static bool run_i8_probe(rknn_matmul_type type) {
         std::printf("run failed: %d\n", ret);
         return false;
     }
+    bench_matmul_run(ctx, get_matmul_type_string(type));
 
     std::printf("%s sizes A=%u B=%u C=%u Ctype=%d\n",
                 get_matmul_type_string(type), attr.A.size, attr.B.size, attr.C.size, attr.C.type);
@@ -271,6 +290,7 @@ static bool run_i4_probe(rknn_matmul_type type) {
         std::printf("run failed: %d\n", ret);
         return false;
     }
+    bench_matmul_run(ctx, get_matmul_type_string(type));
 
     std::printf("%s sizes A=%u B=%u C=%u Ctype=%d\n",
                 get_matmul_type_string(type), attr.A.size, attr.B.size, attr.C.size, attr.C.type);
@@ -358,6 +378,7 @@ static bool run_i8_i4_probe() {
         std::printf("run failed: %d\n", ret);
         return false;
     }
+    bench_matmul_run(ctx, get_matmul_type_string(info.type));
 
     std::printf("%s sizes A=%u B=%u C=%u Ctype=%d\n",
                 get_matmul_type_string(info.type), attr.A.size, attr.B.size, attr.C.size, attr.C.type);

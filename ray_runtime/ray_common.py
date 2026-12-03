@@ -85,6 +85,11 @@ def build_actor_options(target: str, device: str, detached: bool = True, gpu_fra
     }
     if detached:
         options["lifetime"] = "detached"
+    # 把 RKLLM_PROFILE 透传给 Ray actor 进程；actor 由 raylet 拉起，
+    # 不会继承 driver 的环境变量，不显式传就收不到 engine 的 [profile] 输出。
+    profile = os.environ.get("RKLLM_PROFILE")
+    if profile:
+        options["runtime_env"] = {"env_vars": {"RKLLM_PROFILE": profile}}
     # Only the pc target currently participates in Ray GPU resource scheduling.
     # rk3588 workers use the board-local NPU/CPU backend selection inside the engine
     # and should not request Ray GPU slots.

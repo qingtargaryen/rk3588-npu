@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RK3588 · Qwen2.5 Chat</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-2: #1e222b;
+    --line: #2a2f3a;
+    --text: #e8eaed;
+    --muted: #9aa3b2;
+    --accent: #4c8dff;
+    --accent-2: #2f6fd6;
+    --user: #2b4a7d;
+    --ok: #3ddc97;
+    --bad: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: radial-gradient(1200px 600px at 50% -10%, #1b2333 0%, var(--bg) 55%);
+    color: var(--text);
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+          "Microsoft YaHei", Roboto, sans-serif;
+  }
+  .app {
+    max-width: 920px;
+    height: 100%;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    padding: 18px 16px 14px;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  header h1 {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 650;
+    letter-spacing: .2px;
+  }
+  header h1 span { color: var(--muted); font-weight: 400; }
+  .spacer { flex: 1; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 10px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    color: var(--muted);
+    font-size: 12px;
+    background: var(--panel);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(61,220,151,.55); }
+  .dot.bad { background: var(--bad); }
+  button {
+    appearance: none;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    color: var(--text);
+    border-radius: 9px;
+    padding: 7px 12px;
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    transition: background .15s, border-color .15s;
+  }
+  button:hover { background: #262b36; border-color: #3a4150; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary {
+    background: var(--accent-2);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  button.primary:hover { background: var(--accent); }
+  #messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 4px 10px;
+    scroll-behavior: smooth;
+  }
+  .msg {
+    display: flex;
+    margin: 0 0 14px;
+    gap: 10px;
+  }
+  .msg.user { justify-content: flex-end; }
+  .bubble {
+    max-width: min(760px, 86%);
+    padding: 10px 14px;
+    border-radius: 14px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+  .msg.assistant .bubble {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-top-left-radius: 5px;
+  }
+  .msg.user .bubble {
+    background: var(--user);
+    border: 1px solid #35598f;
+    border-top-right-radius: 5px;
+  }
+  .bubble.error {
+    background: rgba(255,107,107,.08);
+    border-color: rgba(255,107,107,.45);
+    color: #ffc9c9;
+  }
+  .typing::after {
+    content: "▍";
+    color: var(--muted);
+    animation: blink 1s steps(1) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+  footer {
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+  }
+  .composer {
+    display: flex;
+    gap: 10px;
+    align-items: flex-end;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 9px;
+  }
+  textarea {
+    flex: 1;
+    resize: none;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    max-height: 180px;
+    min-height: 26px;
+    line-height: 1.55;
+    padding: 4px 6px;
+  }
+  textarea::placeholder { color: #6d7686; }
+  .meta {
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    color: var(--muted);
+    font-size: 12px;
+    padding: 8px 4px 0;
+  }
+  .meta code { color: #b9c4d6; }
+  details {
+    margin-top: 8px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  details summary { cursor: pointer; user-select: none; }
+  details .row {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    margin-top: 8px;
+    flex-wrap: wrap;
+  }
+  details input {
+    flex: 1;
+    min-width: 200px;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 7px 10px;
+    font: inherit;
+    font-size: 13px;
+    outline: none;
+  }
+  details input:focus { border-color: #3d4a63; }
+  .hint { color: var(--muted); font-size: 12px; }
+  @media (max-width: 600px) {
+    .app { padding: 12px 10px 10px; }
+    .bubble { max-width: 92%; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>RK3588 <span>· Qwen2.5-3B</span></h1>
+    <span class="pill"><span id="statusDot" class="dot"></span><span id="statusText">连接中…</span></span>
+    <span class="spacer"></span>
+    <button id="newChat" type="button">新对话</button>
+  </header>
+
+  <main id="messages" aria-live="polite"></main>
+
+  <footer>
+    <form id="form" class="composer">
+      <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+      <button id="send" class="primary" type="submit">发送</button>
+    </form>
+    <div class="meta">
+      <span>session: <code id="session"></code></span>
+      <span id="usage">tokens: -</span>
+      <span class="hint">模型跑在 RK3588 NPU 上，回复可能较慢</span>
+    </div>
+    <details>
+      <summary>连接设置（可选）</summary>
+      <div class="row">
+        <input id="apiKey" type="password" autocomplete="off"
+               placeholder="API Key（服务端没开鉴权就留空）">
+        <span class="hint">保存在浏览器本地，不会上传到其它地方</span>
+      </div>
+    </details>
+  </footer>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const API_CHAT = "/v1/chat/completions";
+  const API_MODELS = "/v1/models";
+  const API_HEALTH = "/health";
+
+  const messagesEl = document.getElementById("messages");
+  const formEl = document.getElementById("form");
+  const inputEl = document.getElementById("input");
+  const sendEl = document.getElementById("send");
+  const newChatEl = document.getElementById("newChat");
+  const statusDot = document.getElementById("statusDot");
+  const statusText = document.getElementById("statusText");
+  const sessionEl = document.getElementById("session");
+  const usageEl = document.getElementById("usage");
+  const apiKeyEl = document.getElementById("apiKey");
+
+  const API_KEY_STORAGE = "rk3588_api_key";
+  apiKeyEl.value = localStorage.getItem(API_KEY_STORAGE) || "";
+  apiKeyEl.addEventListener("input", () => {
+    localStorage.setItem(API_KEY_STORAGE, apiKeyEl.value.trim());
+  });
+
+  let messages = [];         // 发给服务端的完整历史
+  let sessionId = newSessionId();
+  let busy = false;
+  let lastUsage = null;
+
+  function newSessionId() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    return "s-" + Date.now().toString(36) + "-" +
+           Math.random().toString(16).slice(2, 10);
+  }
+
+  function authHeaders() {
+    const key = (apiKeyEl.value || "").trim();
+    return key ? { "Authorization": "Bearer " + key } : {};
+  }
+
+  function setStatus(ready, text) {
+    statusDot.classList.toggle("ok", !!ready);
+    statusDot.classList.toggle("bad", !ready);
+    statusText.textContent = text;
+  }
+
+  function addBubble(role, text, extraClass) {
+    const wrap = document.createElement("div");
+    wrap.className = "msg " + role;
+    const bubble = document.createElement("div");
+    bubble.className = "bubble" + (extraClass ? " " + extraClass : "");
+    bubble.textContent = text;
+    wrap.appendChild(bubble);
+    messagesEl.appendChild(wrap);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+    return bubble;
+  }
+
+  function showUsage(usage) {
+    lastUsage = usage || null;
+    if (!usage) {
+      usageEl.textContent = "tokens: -";
+      return;
+    }
+    usageEl.textContent =
+      `tokens: prompt ${usage.prompt_tokens} · completion ${usage.completion_tokens} · total ${usage.total_tokens}`;
+  }
+
+  function welcome() {
+    addBubble("assistant",
+      "你好，我是跑在 RK3588 上的 Qwen2.5-3B。可以直接开始聊天，历史会保留在当前会话里。");
+  }
+
+  function updateSessionLabel() {
+    sessionEl.textContent = sessionId.slice(0, 8) + "…";
+  }
+
+  function resetChat() {
+    messages = [];
+    sessionId = newSessionId();
+    lastUsage = null;
+    messagesEl.innerHTML = "";
+    updateSessionLabel();
+    showUsage(null);
+    welcome();
+    inputEl.focus();
+  }
+
+  async function checkHealth() {
+    try {
+      const resp = await fetch(API_HEALTH, { cache: "no-store" });
+      const data = await resp.json();
+      if (data.ready) {
+        setStatus(true, "就绪 · " + (data.model || "model"));
+      } else {
+        setStatus(false, "启动中…");
+      }
+    } catch (err) {
+      setStatus(false, "服务离线");
+    }
+  }
+
+  async function loadModelName() {
+    try {
+      const resp = await fetch(API_MODELS, { headers: authHeaders() });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const name = data && data.data && data.data[0] && data.data[0].id;
+      if (name) {
+        document.querySelector("header h1 span").textContent = "· " + name;
+      }
+    } catch (err) { /* 忽略 */ }
+  }
+
+  async function sendMessage(text) {
+    if (busy || !text.trim()) return;
+    text = text.trim();
+
+    messages.push({ role: "user", content: text });
+    addBubble("user", text);
+    const assistantEl = addBubble("assistant", "", "typing");
+    let reply = "";
+    let usage = null;
+
+    busy = true;
+    sendEl.disabled = true;
+    sendEl.textContent = "生成中…";
+
+    try {
+      const resp = await fetch(API_CHAT, {
+        method: "POST",
+        headers: Object.assign({
+          "Content-Type": "application/json",
+          "X-Session-Id": sessionId,
+        }, authHeaders()),
+        body: JSON.stringify({
+          model: "Qwen2.5-3B",
+          messages: messages,
+          max_tokens: 512,
+          temperature: 0.7,
+          top_k: 50,
+          stream: true,
+          stream_options: { include_usage: true },
+        }),
+      });
+
+      if (!resp.ok) {
+        let detail = resp.statusText;
+        try {
+          const err = await resp.json();
+          if (err && err.error && err.error.message) detail = err.error.message;
+        } catch (_) { /* ignore */ }
+        throw new Error("HTTP " + resp.status + " · " + detail);
+      }
+      if (!resp.body) throw new Error("当前浏览器不支持流式读取");
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      function consumeEvent(eventText) {
+        for (const line of eventText.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          const payload = line.slice(5).trim();
+          if (!payload) continue;
+          if (payload === "[DONE]") return;
+          let obj;
+          try {
+            obj = JSON.parse(payload);
+          } catch (_) {
+            continue;
+          }
+          if (obj.error) {
+            throw new Error(obj.error.message || "服务端返回错误");
+          }
+          const choice = obj.choices && obj.choices[0];
+          const delta = choice && choice.delta && choice.delta.content;
+          if (delta) {
+            reply += delta;
+            assistantEl.textContent = reply;
+            assistantEl.classList.add("typing");
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+          }
+          if (obj.usage) usage = obj.usage;
+        }
+      }
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let boundary;
+        while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+          const eventText = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          consumeEvent(eventText);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) consumeEvent(buffer);
+
+      assistantEl.classList.remove("typing");
+      if (!reply) assistantEl.textContent = "（模型没有输出文本）";
+      messages.push({ role: "assistant", content: reply });
+      showUsage(usage);
+    } catch (err) {
+      assistantEl.classList.remove("typing");
+      assistantEl.classList.add("error");
+      assistantEl.textContent = "请求失败：" + (err && err.message ? err.message : err);
+    } finally {
+      busy = false;
+      sendEl.disabled = false;
+      sendEl.textContent = "发送";
+      inputEl.focus();
+    }
+  }
+
+  formEl.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const text = inputEl.value;
+    inputEl.value = "";
+    inputEl.style.height = "auto";
+    sendMessage(text);
+  });
+
+  inputEl.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      formEl.requestSubmit();
+    }
+  });
+
+  inputEl.addEventListener("input", () => {
+    inputEl.style.height = "auto";
+    inputEl.style.height = Math.min(inputEl.scrollHeight, 180) + "px";
+  });
+
+  newChatEl.addEventListener("click", () => {
+    if (busy) return;
+    resetChat();
+  });
+
+  resetChat();
+  checkHealth();
+  loadModelName();
+  setInterval(checkHealth, 10000);
+})();
+</script>
+</body>
+</html>
