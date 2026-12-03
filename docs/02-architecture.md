@@ -1,6 +1,6 @@
 # 02 · 推理内核架构
 
-本文只描述 `worker/`（板端）和 `worker-pc/`（参考实现）的内部结构；分布式编排见 [03-distributed.md](03-distributed.md)，启动命令见 [04-deploy.md](04-deploy.md)。
+本文描述 `core/`（共享内核）、`targets/rk3588/`（板端外壳）和 `targets/pc/`（参考实现）的内部结构；分布式编排见 [03-distributed.md](03-distributed.md)，启动命令见 [04-deploy.md](04-deploy.md)。
 
 ## 1. 分层
 
@@ -24,28 +24,48 @@ Core      half.h | data_types.h | model_config.h
 ## 2. 实际目录
 
 ```text
-worker/
+core/                         # 板端与 PC 共用
 ├── include/
-│   ├── core/      half.h  data_types.h  model_config.h
+│   ├── backend/   backend_type.h（BackendKind）
+│   ├── core/      half.h  data_types.h
 │   ├── ops/       op_linear.h  op_attention.h  op_rmsnorm.h
 │   │              op_softmax.h  op_cast.h  op_embedding.h
-│   ├── backend/   cpu_linear.h  npu_linear.h  npu_linear_w8.h
-│   │              sharded_npu_linear.h
-│   ├── model/     kv_cache.h  qwen2_model.h  transformer_layer.h  weight_loader.h
-│   └── api/       generation_config.h  llm_engine.h
+│   ├── model/     qwen2_model.h  kv_cache.h  transformer_layer.h  weight_loader.h
+│   └── api/       llm_engine.h  generation_config.h
+└── src/
+    ├── ops/       op_attention.cpp  op_rmsnorm.cpp  op_softmax.cpp
+    │              op_cast.cpp  op_embedding.cpp
+    ├── model/     qwen2_model.cpp  kv_cache.cpp  weight_loader.cpp
+    └── api/       llm_engine.cpp
+
+targets/rk3588/               # 板端外壳
+├── include/
+│   ├── core/      model_config.h
+│   └── backend/   cpu_linear.h  npu_linear.h  npu_linear_w8.h
+│                  sharded_npu_linear.h
 ├── src/
-│   ├── ops/       op_linear.cpp  op_attention.cpp  op_rmsnorm.cpp ...
+│   ├── ops/       op_linear.cpp（工厂）
 │   ├── backend/   cpu_linear.cpp  npu_linear.cpp  npu_linear_w8.cpp
 │   │              sharded_npu_linear.cpp
-│   ├── model/     qwen2_model.cpp  kv_cache.cpp  weight_loader.cpp
-│   ├── api/       llm_engine.cpp
 │   ├── main.cpp   chat_main.cpp
 │   └── tools/     probe_matmul_w8.cpp
+├── lib/           rknpu2 SDK
 ├── build-linux.sh
+└── CMakeLists.txt
+
+targets/pc/                   # PC 外壳
+├── include/
+│   ├── core/      model_config.h
+│   └── backend/   device_type.h  cpu_linear.h  gpu_linear.h  gpu_kv_cache.h
+├── src/
+│   ├── ops/       op_linear.cpp（工厂）  op_attention_cuda_stub.cpp
+│   │              op_attention_cuda.cu（可选）
+│   ├── backend/   device_type.cpp  cpu_linear.cpp  gpu_linear.cpp  gpu_kv_cache.cpp
+│   └── main.cpp   chat_main.cpp  gpu_probe.cpp
 └── CMakeLists.txt
 ```
 
-注意：RoPE、SiLU、残差、采样没有独立的 `op_*.cpp`，实现位于 `src/model/qwen2_model.cpp`。`worker_arch.md` 等旧文档里列的 `op_rope.h` / `op_silu.h` / `op_elementwise.h` / `op_sampling.h` 在当前代码中不存在。
+注意：RoPE、SiLU、残差、采样没有独立的 `op_*.cpp`，实现位于 `targets/*/src/model/qwen2_model.cpp`。`worker_arch.md` 等旧文档里列的 `op_rope.h` / `op_silu.h` / `op_elementwise.h` / `op_sampling.h` 在当前代码中不存在。
 
 ## 3. CPU / NPU 分工
 
@@ -81,14 +101,16 @@ RMSNorm(CPU)
 
 ## 4. 线性层后端
 
-所有线性层都是 `ILinearOp`，由 `make_linear(backend, layer_idx, role)` 创建。`LinearBackend` 四种取值：
+所有线性层都是 `ILinearOp`，由 `make_linear(backend, layer_idx, role)` 创建。后端类型统一为 `BackendKind`（`core/include/backend/backend_type.h`），并保留 `LinearBackend` / `ComputeDevice` 兼容别名。
 
 | 取值 | 行为 |
 |---|---|
-| `NPU` | 自动：按 `K*N` 阈值决定单核还是三核分片 |
-| `NPU_SINGLE` | 强制单核 |
-| `NPU_SHARDED` | 强制按 N 切 3 片，绑 3 个 NPU core |
-| `CPU` | CPU fallback，排查内存 / 精度问题时用 |
+| `NPU` | 板端：按 `K*N` 阈值决定单核还是三核分片 |
+| `NPU_SINGLE` | 板端：强制单核 |
+| `NPU_SHARDED` | 板端：强制按 N 切 3 片，绑 3 个 NPU core |
+| `CPU` | 板端 fallback / PC 默认 |
+| `GPU` | PC：CUDA 后端，不可用时回退 CPU |
+| `AUTO` | PC：按 GPU 可用性解析；板端等价于 NPU |
 
 默认 NPU 路径的实际后端：
 
@@ -105,7 +127,7 @@ RKLLM_NPU_SHARD_MIN_OPS=3000000 # 调整触发分片的 K*N 阈值
 RKLLM_LM_HEAD_BACKEND=CPU       # lm_head 切 CPU，排查 NPU 内存问题
 ```
 
-完整列表见 `worker/src/` 中的 `getenv("RKLLM_...")`。
+完整列表见 `targets/rk3588/src/` 中的 `getenv("RKLLM_...")`。
 
 ## 5. 权重与内存
 
@@ -154,14 +176,17 @@ struct PartitionConfig {
 
 结构参数由 `config.json` 解析后传入；不传时使用 `model_config.h` 的 Qwen2-1.5B 默认值。
 
-## 8. worker / worker-pc / bindings
+## 8. core / targets / bindings
 
 ```text
-worker/       板端内核：NPU 后端 + 单板诊断 CLI
-worker-pc/    PC 内核：CPU / CUDA 后端，API 与 worker 对齐
-bindings/     pybind11：把两套内核包装成 runtime.create_engine(target)
+core/              共享：算子实现、KV 与基础头
+targets/rk3588/    板端外壳：NPU 后端、模型/引擎、单板诊断 CLI
+targets/pc/        PC 外壳：CPU / CUDA 后端
+bindings/          pybind11：把两套外壳包装成 runtime.create_engine(target)
 ```
 
-- `worker-pc` 与 `worker` 的 `api/model/ops` 高度重复，但后端不同；这是当前的技术债，重构方向见 [07-roadmap.md](07-roadmap.md)。
+- 共享算子、attention、KV、`weight_loader`、模型、引擎和 `BackendKind` 已归位到 `core/`；剩余 target-specific 代码是 `op_linear.cpp`（工厂）、各 backend 实现、`cpu_linear.h` 和 `model_config.h`（CLI 默认值）。
+- `model_config.h` 的默认值仍按目标不同：板端 3B/16384，PC 1.5B/32768。生产路径由 `config.json` 覆盖；CLI 直接用编译默认值。
+- PC 构建启用 CUDA 时，`core/src/model/qwen2_model.cpp` 里的 GPU KV / CUDA attention 分支通过 `WORKER_PC_ENABLE_CUDA` 编入；板端构建不包含这些分支。
 - `bindings/python/runtime/engine.py` 暴露统一接口：`load / reset / generate / tokens_to_hidden / hidden_forward / hidden_to_token / hidden_to_token_sampled / snapshot_kv_state / restore_kv_state`。
 - `device` 字符串映射：`pc` → `cpu/gpu/auto`；`rk3588` → `npu/auto/single/sharded/npu_single/npu_sharded`。

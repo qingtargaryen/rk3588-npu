@@ -1,6 +1,6 @@
 # bindings
 
-Python ↔ C++ 推理执行器的桥接。对上层暴露统一接口，不把 Python 逻辑放进 `worker/` 或 `worker-pc/`。
+Python ↔ C++ 推理执行器的桥接。对上层暴露统一接口，不把 Python 逻辑放进 `targets/rk3588/` 或 `targets/pc/`。
 
 ```text
 bindings/python/runtime/

@@ -28,19 +28,19 @@ pybind11 模块与 Python 版本绑定：换解释器（比如系统 python3.14�
 
 | 产物 | 在哪构建 | 用途 |
 |---|---|---|
-| `worker/install/*` | PC 交叉编译 | 板端内核与单板诊断 CLI |
+| `targets/rk3588/install/*` | PC 交叉编译 | 板端内核与单板诊断 CLI |
 | `pc_engine*.so` | PC 本机 | PC 参考实现、本地开发 |
 | `rk3588_engine.so` | PC 交叉编译 | 板端 Ray 的 pybind11 模块 |
 
-### 2.1 worker（aarch64）
+### 2.1 targets/rk3588（aarch64）
 
 ```bash
-cd worker
+cd targets/rk3588
 export GCC_COMPILER=aarch64-linux-gnu   # 脚本找不到编译器时设置
 ./build-linux.sh
 ```
 
-产物在 `worker/install/`：`qwen2_demo`、`qwen2_chat`、`probe_matmul_w8`、`librknnrt.so`。
+产物在 `targets/rk3588/install/`：`qwen2_demo`、`qwen2_chat`、`probe_matmul_w8`、`librknnrt.so`。
 
 ### 2.2 PC binding
 
@@ -74,23 +74,26 @@ cmake -S bindings -B bindings/build-rk3588 \
 cmake --build bindings/build-rk3588 -j4
 ```
 
-实测可用的手工命令（改了 C++ 后必须重出；`worker/build/aarch64-pic` 需先用 `-DCMAKE_POSITION_INDEPENDENT_CODE=ON` 配置）：
+实测可用的手工命令（改了 C++ 后必须重出；`targets/rk3588/build/aarch64-pic` 需先用 `-DCMAKE_POSITION_INDEPENDENT_CODE=ON` 配置）：
 
 ```bash
-cmake --build worker/build/aarch64-pic -j$(nproc)
+cmake --build targets/rk3588/build/aarch64-pic -j$(nproc)
 
 aarch64-linux-gnu-g++ -O3 -fPIC -std=gnu++17 -shared \
-  -I bindings/include -I worker/include \
-  -I worker/lib/rknpu2/runtime/Linux/librknn_api/include \
-  -I worker/lib/rknpu2/fp16/include \
+  -I bindings/include -I targets/rk3588/include -I core/include \
+  -I targets/rk3588/lib/rknpu2/runtime/Linux/librknn_api/include \
+  -I targets/rk3588/lib/rknpu2/fp16/include \
   -I <pybind11>/include \
   -I .sysroot/include -I .sysroot/include/python3.10 \
   bindings/src/rk3588_engine_module.cpp \
-  worker/build/aarch64-pic/libworker_core.a \
-  -L worker/lib/rknpu2/runtime/Linux/librknn_api/aarch64 \
+  targets/rk3588/build/aarch64-pic/libworker_core.a \
+  targets/rk3588/build/aarch64-pic/core_build/libcore_common.a \
+  -L targets/rk3588/lib/rknpu2/runtime/Linux/librknn_api/aarch64 \
   -lrknnrt -lpthread -ldl \
   -o bindings/python/runtime/rk3588_engine.so
 ```
+
+静态链接时要显式带上 `core_build/libcore_common.a`，否则 `libworker_core.a` 里的算子符号未解析。
 
 关键点：Python 3.10 的 `pyconfig.h` 会 include `<aarch64-linux-gnu/python3.10/pyconfig.h>`，所以 `.sysroot/include` 和 `.sysroot/include/python3.10` **两个都要加**。
 

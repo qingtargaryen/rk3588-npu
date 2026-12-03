@@ -89,14 +89,18 @@ Tensor recv(rank);
 
 | 现有 | 目标 | 处理 |
 |---|---|---|
-| `worker/src/model/qwen2_model.cpp` | `engine/worker/model/` | 保留计算逻辑，拆出调度与生成循环 |
-| `worker/src/ops/*` | `engine/worker/ops/` | 保留 |
-| `worker/src/backend/npu_linear_w8.cpp` 等 | `engine/worker/backend/npu/` | 保留，补统一接口 |
-| `worker/src/backend/cpu_linear.cpp` | `engine/worker/backend/cpu/` | 保留 |
-| `worker/src/api/llm_engine.cpp` | `engine/engine_core.cpp` | 重写为 `add_request/step/abort` |
-| `worker/src/model/kv_cache.cpp` | `engine/kv_cache/` | 替换为 block manager |
-| `worker-pc/src/backend/gpu_linear.cpp` | `engine/worker/backend/cuda/` | 保留，迁入共享 core |
-| `worker-pc/src/{model,ops,api}` | 与 `worker` 合并 | 消除双胞胎 |
+| `core/src/model/qwen2_model.cpp` | `engine/worker/model/` | 保留计算逻辑，拆出调度与生成循环 |
+| `targets/rk3588/src/ops/*` | `engine/worker/ops/` | 保留 |
+| `targets/rk3588/src/backend/npu_linear_w8.cpp` 等 | `engine/worker/backend/npu/` | 保留，补统一接口 |
+| `targets/rk3588/src/backend/cpu_linear.cpp` | `engine/worker/backend/cpu/` | 保留 |
+| `core/src/api/llm_engine.cpp` | `engine/engine_core.cpp` | 重写为 `add_request/step/abort` |
+| `core/src/model/kv_cache.cpp` | `engine/kv_cache/` | 替换为 block manager |
+| `core/src/model/weight_loader.cpp` | `engine/worker/model/` | 保留 |
+| `core/src/ops/*` | `engine/worker/ops/` | 保留，继续合并分叉算子 |
+| `core/include/backend/backend_type.h` | `engine/backend/` | 统一 `BackendKind` |
+| `targets/{rk3588,pc}/src/ops/op_linear.cpp` | `engine/backend/` | 合并为后端注册机制 |
+| `targets/pc/src/backend/gpu_linear.cpp` | `engine/worker/backend/cuda/` | 保留，迁入共享 core |
+| `targets/pc/src/ops/*` | 与 `targets/rk3588` 的工厂合并 | 消除双胞胎 |
 | `ray_runtime/rr/engine/actors.py` | `transport/ray/` + `serving/` | 拆出编排与传输 |
 | `ray_runtime/rr/server/api_server.py` | `serving/` | 保留，去掉 actor 细节 |
 

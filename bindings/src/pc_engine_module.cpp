@@ -68,12 +68,19 @@ public:
                      cfg.num_attention_heads, cfg.num_kv_heads, cfg.head_dim,
                      cfg.intermediate_size, cfg.vocab_size, cfg.max_position);
         const ComputeDevice parsed = parse_compute_device(device);
+        const DeviceConfig resolved = resolve_device_config(parsed);
+        if (resolved.used_fallback) {
+            std::fprintf(stderr,
+                         "[bindings/pc_engine] device=%s unavailable, fallback to %s\n",
+                         compute_device_name(resolved.requested),
+                         compute_device_name(resolved.resolved));
+        }
         LLMEngine::PartitionConfig partition;
         partition.layer_begin = layer_begin;
         partition.layer_end = layer_end;
         partition.include_embedding = include_embedding;
         partition.include_final_norm_and_head = include_final_norm_and_head;
-        if (!engine_->load(model_dir, parsed, partition, cfg)) {
+        if (!engine_->load(model_dir, resolved.resolved, partition, cfg)) {
             throw std::runtime_error("failed to load worker-pc model");
         }
         std::fprintf(stderr, "[bindings/pc_engine] load leave\n");

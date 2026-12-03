@@ -14,7 +14,7 @@ HTTP / OpenAI SDK / 网页
             ├─ stage  [4,24)                       board2
             └─ tail   [24,36) + final norm + lm_head  board1
        └─ runtime.create_engine("rk3588")       pybind11
-            └─ worker/  C++ 推理内核（NPU 线性层 + CPU 其余算子）
+            └─ targets/rk3588/  C++ 推理内核（NPU 线性层 + CPU 其余算子）
 ```
 
 - 层区间不是写死的：由 `<model_dir>/rk3588_serve.json` 或 `--head-end/--tail-begin` 决定，层数读 `config.json`。
@@ -25,8 +25,9 @@ HTTP / OpenAI SDK / 网页
 
 | 目录 | 内容 |
 |---|---|
-| `worker/` | RK3588 推理内核、NPU 后端、单板诊断 CLI |
-| `worker-pc/` | PC 侧 CPU / CUDA 参考实现 |
+| `core/` | 共享内核：算子、KV、模型、引擎 |
+| `targets/rk3588/` | 板端外壳：NPU 后端、单板诊断 CLI |
+| `targets/pc/` | PC 外壳：CPU / CUDA 后端 |
 | `bindings/` | pybind11 模块：`pc_engine`、`rk3588_engine` |
 | `ray_runtime/` | Ray 编排、HTTP 网关、客户端与压测；实现集中在 `rr/`，顶层保留兼容入口 |
 | `models/` | 纯数据：权重、`config.json`、tokenizer、按板切片（大文件不入库） |
@@ -54,12 +55,12 @@ PYTHONPATH=bindings/python python3 ray_runtime/single_worker_demo.py \
 ### 2. 交叉编译板端内核
 
 ```bash
-cd worker
+cd targets/rk3588
 export GCC_COMPILER=aarch64-linux-gnu   # 脚本找不到编译器时设置
 ./build-linux.sh
 ```
 
-产物在 `worker/install/`，部署步骤见 [docs/04-deploy.md](docs/04-deploy.md)。
+产物在 `targets/rk3588/install/`，部署步骤见 [docs/04-deploy.md](docs/04-deploy.md)。
 
 ### 3. 板上启动服务
 

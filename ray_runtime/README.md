@@ -1,6 +1,6 @@
 # ray_runtime
 
-Ray 接入层：actor 编排、HTTP 网关、客户端与压测工具。推理本身在 `bindings/` + `worker/`，这里不加载模型。
+Ray 接入层：actor 编排、HTTP 网关、客户端与压测工具。推理本身在 `bindings/` + `targets/rk3588/`，这里不加载模型。
 
 ## 结构
 

@@ -28,7 +28,7 @@ list(APPEND CMAKE_PREFIX_PATH "${PYBIND11_CMAKE_DIR}")
 find_package(pybind11 CONFIG REQUIRED)
 
 if(BUILD_PC_PYTHON)
-    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../worker-pc ${CMAKE_CURRENT_BINARY_DIR}/worker-pc-build)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../targets/pc ${CMAKE_CURRENT_BINARY_DIR}/worker-pc-build)
 endif()
 
 if(BUILD_RK3588_PYTHON AND NOT RK3588_ENGINE_SMOKE_TEST)
@@ -36,7 +36,7 @@ if(BUILD_RK3588_PYTHON AND NOT RK3588_ENGINE_SMOKE_TEST)
         message(FATAL_ERROR "RK3588_PYTHON_INCLUDE_DIR is required when BUILD_RK3588_PYTHON=ON")
     endif()
     set(BUILD_WORKER_APPS OFF CACHE BOOL "Build worker example apps" FORCE)
-    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../worker ${CMAKE_CURRENT_BINARY_DIR}/rk3588-worker-build)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../targets/rk3588 ${CMAKE_CURRENT_BINARY_DIR}/rk3588-worker-build)
     set_target_properties(worker_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()
 
@@ -47,7 +47,8 @@ if(BUILD_PC_PYTHON)
 
     target_include_directories(pc_engine PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/../worker-pc/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../targets/pc/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../core/include
     )
 
     target_link_libraries(pc_engine PRIVATE
@@ -73,7 +74,8 @@ if(BUILD_RK3588_PYTHON)
 
     target_include_directories(rk3588_engine PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/../worker/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../targets/rk3588/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../core/include
         ${RK3588_PYTHON_INCLUDE_DIR}
         ${RK3588_PYTHON_CONFIG_INCLUDE_DIR}
         ${pybind11_INCLUDE_DIRS}

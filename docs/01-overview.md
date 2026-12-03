@@ -48,7 +48,7 @@
 
 ```text
 ① Ray + HTTP（当前主线）
-   api_server → Ray actor → rk3588_engine → worker/ 内核
+   api_server → Ray actor → rk3588_engine → targets/rk3588/ 内核
    优点：常驻、可命名、可多机、按角色落点；板端需要 chroot Python。
 
 ② PC 参考实现（开发用）
