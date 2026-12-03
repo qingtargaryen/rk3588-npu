@@ -1,0 +1,65 @@
+{
+  "note": "PC CPU 参考基线；greedy；token 序列必须逐位一致。板端 FP16 边界可能有个别差异。",
+  "cases": [
+    {
+      "id": "qwen1.5b-greet-1",
+      "model_dir": "models/qwen1.5b-instruct/Qwen2-1.5B-Instruct",
+      "device": "cpu",
+      "tokens": [
+        151644,
+        8948,
+        198
+      ],
+      "max_new_tokens": 1,
+      "output_ids": [
+        40
+      ]
+    },
+    {
+      "id": "qwen1.5b-chat-4",
+      "model_dir": "models/qwen1.5b-instruct/Qwen2-1.5B-Instruct",
+      "device": "cpu",
+      "tokens": [
+        151644,
+        8948,
+        198,
+        2610,
+        525,
+        264,
+        10950,
+        17847,
+        13,
+        151645
+      ],
+      "max_new_tokens": 4,
+      "output_ids": [
+        198,
+        151644,
+        198,
+        40
+      ]
+    },
+    {
+      "id": "qwen1.5b-code-4",
+      "model_dir": "models/qwen1.5b-instruct/Qwen2-1.5B-Instruct",
+      "device": "cpu",
+      "tokens": [
+        151644,
+        872,
+        198,
+        108386,
+        101055,
+        107748,
+        104968,
+        151645
+      ],
+      "max_new_tokens": 4,
+      "output_ids": [
+        198,
+        151644,
+        77091,
+        271
+      ]
+    }
+  ]
+}

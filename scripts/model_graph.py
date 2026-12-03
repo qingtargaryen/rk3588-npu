@@ -8,8 +8,9 @@
 import os, json, sys, io
 from safetensors import safe_open
 
-MODEL_PATH = "./qwen1.5b-instruct/Qwen2-1.5B-Instruct"
-OUTPUT_FILE = "./qwen1.5b-instruct/qwen1.5b-instruct_layout.txt"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MODEL_PATH = os.path.join(REPO_ROOT, "models/qwen1.5b-instruct/Qwen2-1.5B-Instruct")
+OUTPUT_FILE = os.path.join(REPO_ROOT, "models/qwen1.5b-instruct/qwen1.5b-instruct_layout.txt")
 
 class Tee:
     def __init__(self, *streams):
@@ -211,4 +212,4 @@ print("=" * 75)
 # 关闭文件并恢复 stdout
 sys.stdout = sys.__stdout__
 _file.close()
-print(f"\n已保存到文件: model/{OUTPUT_FILE}")
+print(f"\n已保存到文件: {OUTPUT_FILE}")

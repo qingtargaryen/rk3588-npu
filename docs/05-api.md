@@ -129,7 +129,7 @@ data: [DONE]
 
 | 文件 | 用途 |
 |---|---|
-| `ray_runtime/chat_page.html` | 浏览器聊天页，`GET /chat` |
+| `ray_runtime/assets/chat_page.html` | 浏览器聊天页，`GET /chat` |
 | `ray_runtime/chat.py` | 板端交互式多轮 CLI（chroot 内运行） |
 | `ray_runtime/chat_client.py` | PC 端 CLI，经 SSH 隧道访问 `http://127.0.0.1:8000` |
 | `ray_runtime/chat_request.py` | 单次提问 |

@@ -5,12 +5,12 @@
 
 用法：
     # 自动选源
-    python3 models/download_instruct.py
+    python3 scripts/download_instruct.py
 
     # 强制指定来源
-    python3 models/download_instruct.py --source modelscope
-    python3 models/download_instruct.py --source hf-mirror
-    python3 models/download_instruct.py --source huggingface
+    python3 scripts/download_instruct.py --source modelscope
+    python3 scripts/download_instruct.py --source hf-mirror
+    python3 scripts/download_instruct.py --source huggingface
 """
 
 import os
@@ -21,7 +21,8 @@ import argparse
 HF_MODEL_ID = "Qwen/Qwen2-1.5B-Instruct"
 MS_MODEL_ID = "qwen/Qwen2-1.5B-Instruct"  # ModelScope ID（阿里云，国内最快）
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-SAVE_DIR = os.path.join(SCRIPT_DIR, "qwen1.5b-instruct/Qwen2-1.5B-Instruct")
+REPO_ROOT = os.path.dirname(SCRIPT_DIR)
+SAVE_DIR = os.path.join(REPO_ROOT, "models/qwen1.5b-instruct/Qwen2-1.5B-Instruct")
 
 
 # ============================================================

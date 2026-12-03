@@ -2,23 +2,37 @@
 
 Ray 接入层：actor 编排、HTTP 网关、客户端与压测工具。推理本身在 `bindings/` + `worker/`，这里不加载模型。
 
-| 文件 | 作用 |
-|---|---|
-| `serve_worker.py` | 创建 full 或 distributed actor；切分来自 `rk3588_serve.json` |
-| `actors.py` | `FullModel` / `Head` / `Stage` / `Tail` / `DistributedPipeline` |
-| `model_spec.py` | 读 `config.json`、`rk3588_serve.json` |
-| `ray_common.py` | Ray 初始化、actor 选项、自定义资源 |
-| `api_server.py` | OpenAI 兼容 HTTP 网关 |
-| `chat.py` / `chat_client.py` / `chat_request.py` | 对话客户端 |
-| `generate_request.py` | 绕过 HTTP，直接调 actor |
-| `actor_status.py` / `stop_worker.py` | actor 状态与停止 |
-| `net_probe.py` | 板间连通性探测 |
-| `bench_pipeline.py` / `bench_concurrency.py` | 分阶段 / 并发压测 |
+## 结构
 
-启动与参数：
+```text
+ray_runtime/
+├── rr/
+│   ├── common/   ray_common.py  model_spec.py
+│   ├── engine/   actors.py
+│   ├── server/   serve_worker.py  api_server.py
+│   ├── client/   chat.py  chat_client.py  chat_request.py  generate_request.py
+│   └── tools/    actor_status.py  stop_worker.py  net_probe.py
+│                 bench_pipeline.py  bench_concurrency.py
+│                 single_worker_demo.py  chat_log.py
+├── assets/       chat_page.html
+└── *.py          兼容 shim：保留原来的入口路径
+```
 
-- [../docs/04-deploy.md](../docs/04-deploy.md)
+顶层 `serve_worker.py`、`api_server.py` 等只是转发到 `rr.*`；文档和板端启动命令可以继续用原路径。
+
+## 运行
+
+```bash
+export PYTHONPATH=bindings/python
+python3 ray_runtime/serve_worker.py <model_dir> --target pc --device cpu --actor-name pc-full-model
+```
+
+`init_ray` 会把本目录补进 Ray actor 的 `PYTHONPATH`，保证 worker 能 import `rr.*`。
+
+## 部署注意
+
+板端同步时必须复制**整个 `ray_runtime/`**（包括 `rr/` 和 `assets/`），只拷顶层 `*.py` 会缺实现和聊天页。
+
+- 启动与参数：[../docs/04-deploy.md](../docs/04-deploy.md)
 - 接口与客户端：[../docs/05-api.md](../docs/05-api.md)
 - 分布式设计：[../docs/03-distributed.md](../docs/03-distributed.md)
-
-环境变量：`PYTHONPATH` 需同时包含 `bindings/python`（或板端 `/opt/rk3588-ray/python`）和本目录。

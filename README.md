@@ -28,9 +28,10 @@ HTTP / OpenAI SDK / 网页
 | `worker/` | RK3588 推理内核、NPU 后端、单板诊断 CLI |
 | `worker-pc/` | PC 侧 CPU / CUDA 参考实现 |
 | `bindings/` | pybind11 模块：`pc_engine`、`rk3588_engine` |
-| `ray_runtime/` | Ray actor、HTTP 网关、客户端与压测工具 |
-| `models/` | 模型目录、按板切片、`rk3588_serve.json`（大文件不入库） |
-| `scripts/` | safetensors 合并 / 切分、环境脚本 |
+| `ray_runtime/` | Ray 编排、HTTP 网关、客户端与压测；实现集中在 `rr/`，顶层保留兼容入口 |
+| `models/` | 纯数据：权重、`config.json`、tokenizer、按板切片（大文件不入库） |
+| `scripts/` | safetensors 合并 / 切分、模型下载与结构检查、环境脚本 |
+| `tests/` | `tests/golden/`：PC CPU 参考基线 |
 | `docs/` | 新文档（01–07）；`docs/archive/` 为历史文档存档 |
 
 ## 快速开始
@@ -71,7 +72,15 @@ export GCC_COMPILER=aarch64-linux-gnu   # 脚本找不到编译器时设置
 
 完整的手工启动、环境变量和排障见 [docs/04-deploy.md](docs/04-deploy.md)。
 
-### 4. 调 HTTP API
+### 4. 跑回归基线
+
+```bash
+PYTHON=~/miniconda3/envs/rk3588/bin/python ./tests/golden/run_pc.sh
+```
+
+固定输入 + greedy，逐 token 对比；改内核或抽 core 前先跑一遍。说明见 [tests/golden/README.md](tests/golden/README.md)。
+
+### 5. 调 HTTP API
 
 ```bash
 curl http://board1:8000/v1/chat/completions \

@@ -52,6 +52,12 @@ cmake --build bindings/build -j4
 
 产物：`bindings/python/runtime/pc_engine*.so`。
 
+构建后跑一次回归基线：
+
+```bash
+PYTHON=~/miniconda3/envs/rk3588/bin/python ./tests/golden/run_pc.sh
+```
+
 ### 2.3 rk3588 binding
 
 CMake 入口：
@@ -93,8 +99,10 @@ aarch64-linux-gnu-g++ -O3 -fPIC -std=gnu++17 -shared \
 ```text
 /opt/rk3588-ray/python/runtime/rk3588_engine.so
 /opt/rk3588-ray/python/runtime/engine.py
-/opt/rk3588-ray/ray_runtime/*.py
+/opt/rk3588-ray/ray_runtime/**        # 必须包含 rr/ 与 assets/
 ```
+
+顶层 `ray_runtime/*.py` 只是兼容 shim，真实实现在 `rr/`；同步时如果只拷 `*.py`，会缺包和聊天页。
 
 board1 和 board2 都要更新 `rk3588_engine.so`（stage actor 在 board2 上跑）。
 

@@ -97,8 +97,8 @@ Tensor recv(rank);
 | `worker/src/model/kv_cache.cpp` | `engine/kv_cache/` | 替换为 block manager |
 | `worker-pc/src/backend/gpu_linear.cpp` | `engine/worker/backend/cuda/` | 保留，迁入共享 core |
 | `worker-pc/src/{model,ops,api}` | 与 `worker` 合并 | 消除双胞胎 |
-| `ray_runtime/actors.py` | `transport/ray/` + `serving/` | 拆出编排与传输 |
-| `ray_runtime/api_server.py` | `serving/` | 保留，去掉 actor 细节 |
+| `ray_runtime/rr/engine/actors.py` | `transport/ray/` + `serving/` | 拆出编排与传输 |
+| `ray_runtime/rr/server/api_server.py` | `serving/` | 保留，去掉 actor 细节 |
 
 原生 C++ RPC 控制面（`worker_rpc_server`、`worker_pc_rpc_server`、`scheduler/`、`common/protocol.h`）已移除，不再迁入新架构。
 
