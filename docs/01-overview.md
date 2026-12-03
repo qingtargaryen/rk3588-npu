@@ -4,7 +4,7 @@
 
 把 Qwen2 系列模型放进 RK3588 板子：单板上能跑完整模型；单板放不下时，按 Transformer 层切到多块板，板间只传 hidden states。
 
-推理内核是 C++。板端原生链路不需要 Python；Ray 链路在板子的 22.04 chroot 内使用 Python 3.10 + Ray，Python 只做编排和编解码，不参与算子计算。
+推理内核是 C++。Ray 链路在板子的 22.04 chroot 内使用 Python 3.10 + Ray，Python 只做编排和编解码，不参与算子计算；单板诊断可以用纯 C++ 的 `qwen2_demo` / `qwen2_chat`。
 
 ## 2. 硬件与硬约束
 
@@ -33,7 +33,6 @@
 
 - 单板全模型（1.5B）；
 - 双板 3B：head / stage / tail + Ray；
-- 板端原生 C++ RPC 双板链路（1.5B）；
 - OpenAI 兼容 HTTP API（流式 / 非流式）、网页与 CLI 客户端；
 - 随机采样（temperature / top-k / top-p / seed）；
 - 按 session 的 KV 快照与恢复。
@@ -45,23 +44,21 @@
 - 超过两个 stage 的实机拓扑；
 - 跨请求的调度公平性、抢占、超时重试。
 
-## 5. 三条执行路径
+## 5. 两套执行外壳
 
 ```text
-① Ray 主链路（当前主线）
+① Ray + HTTP（当前主线）
    api_server → Ray actor → rk3588_engine → worker/ 内核
    优点：常驻、可命名、可多机、按角色落点；板端需要 chroot Python。
 
-② 原生 C++ RPC（备用）
-   distributed_token_demo → worker_rpc_server --mode head/stage/tail
-   优点：纯 C++，板端无 Python；没有 HTTP，输入输出是 token id。
-
-③ PC 参考实现（开发用）
+② PC 参考实现（开发用）
    pc_engine / worker-pc → CPU 或 CUDA
-   优点：本机即可验证模型逻辑与分布式协议，不占板子。
+   优点：本机即可验证模型逻辑，不占板子。
 ```
 
-三者共用同一套 `LLMEngine` 语义：`generate`（全模型）以及 `tokens_to_hidden` / `hidden_forward` / `hidden_to_token`（分段）。差别只在传输与编排。
+两者共用同一套 `LLMEngine` 语义：`generate`（全模型）以及 `tokens_to_hidden` / `hidden_forward` / `hidden_to_token`（分段）。差别只在传输与编排。
+
+单板诊断工具 `qwen2_demo` / `qwen2_chat` 仍然保留：直接加载全模型，输入输出都是 token id，不是一套控制面。
 
 ## 6. 术语
 

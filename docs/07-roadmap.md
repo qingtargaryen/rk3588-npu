@@ -40,7 +40,7 @@ serving/                 OpenAI HTTP 网关
                  ├─ model/   Qwen2 模型（层区间可配置）
                  ├─ ops/     CPU 算子
                  └─ backend/ NPU(w8) | CPU | CUDA(PC)
-transport/               rank 之间：inproc | direct RPC | Ray
+transport/               rank 之间：inproc | Ray
 deploy/                  切分方案、板端脚本、chroot/venv
 bench/                   性能与正确性基线
 ```
@@ -95,13 +95,12 @@ Tensor recv(rank);
 | `worker/src/backend/cpu_linear.cpp` | `engine/worker/backend/cpu/` | 保留 |
 | `worker/src/api/llm_engine.cpp` | `engine/engine_core.cpp` | 重写为 `add_request/step/abort` |
 | `worker/src/model/kv_cache.cpp` | `engine/kv_cache/` | 替换为 block manager |
-| `worker/src/network/worker_service.cpp` | `engine/worker/` + `transport/rpc/` | 拆分职责 |
 | `worker-pc/src/backend/gpu_linear.cpp` | `engine/worker/backend/cuda/` | 保留，迁入共享 core |
 | `worker-pc/src/{model,ops,api}` | 与 `worker` 合并 | 消除双胞胎 |
 | `ray_runtime/actors.py` | `transport/ray/` + `serving/` | 拆出编排与传输 |
 | `ray_runtime/api_server.py` | `serving/` | 保留，去掉 actor 细节 |
-| `common/include/distributed/protocol.h` | `transport/rpc/protocol.h` | 保留，版本化 |
-| `scheduler/` | `engine/scheduler/` | 只保留真正使用的部分，协调器进 archive |
+
+原生 C++ RPC 控制面（`worker_rpc_server`、`worker_pc_rpc_server`、`scheduler/`、`common/protocol.h`）已移除，不再迁入新架构。
 
 ## 6. 里程碑
 
@@ -112,7 +111,7 @@ Tensor recv(rank);
 | M2 | 新 `EngineCore` + `Worker(rank)`，先跑单板 full | 输出一致，延迟不退化 |
 | M3 | paged KV + block manager + prefix cache | 多轮第二轮 prefill 明显加速；单轮结果不变 |
 | M4 | scheduler：队列、流式、abort、多会话 | 并发不串会话，可中断 |
-| M5 | pipeline rank 落到 `Transport`，实现 direct RPC 与 Ray | 双板复现基线，两条链路结果一致 |
+| M5 | pipeline rank 落到 `Transport`，实现 Ray | 双板复现基线 |
 | M6 | serving 收敛（OpenAI API、metrics），下线旧入口 | 只保留一套主链路 |
 
 每个里程碑都跑同一套 golden test，避免「重构完了不知道对不对」。
@@ -121,7 +120,7 @@ Tensor recv(rank);
 
 - 新仓从 M0 开始，独立于当前仓库；当前仓库不改 C++ 内核和板端部署。
 - 现有系统继续可用，作为新仓的对照实现和回退方案。
-- 协议、模型切分、`rk3588_serve.json` 可以直接复用。
+- 模型切分、`rk3588_serve.json` 可以直接复用；原生 RPC 协议已随控制面移除。
 - 新仓的第一份文档就是本文的扩展版，而不是复制当前的 01–06。
 
 ## 8. 风险
@@ -130,5 +129,5 @@ Tensor recv(rank);
 |---|---|
 | 抽共享 core 时破坏板端 | M1 先做，golden test 锁输出，单板验证后再动双板 |
 | paged KV 与 CPU attention 的寻址开销 | 先测量再决定 block 大小；保留连续 KV 作为 fallback |
-| Ray 与 direct RPC 语义漂移 | 两条 Transport 跑同一组契约测试 |
+| Ray 版本升级导致 actor API 变化 | 固定 Ray 版本，保留一组 transport 契约测试 |
 | 新仓范围膨胀 | 不做 continuous batching、不做 GPU/NPU 混合调度，除非硬件变化 |

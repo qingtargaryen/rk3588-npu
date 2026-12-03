@@ -8,14 +8,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BUILD_WORKER_PC_APPS "Build worker-pc example apps" ON)
-option(BUILD_WORKER_PC_RPC "Build worker-pc RPC server" ON)
 option(BUILD_WORKER_PC_GPU_STUB "Enable GPU backend abstraction stub" ON)
 option(BUILD_WORKER_PC_CUDA "Enable CUDA linear backend when toolkit is available" ON)
 
-include_directories(
-    include
-    ${CMAKE_CURRENT_SOURCE_DIR}/../common/include
-)
+include_directories(include)
 
 set(WORKER_PC_OPS_SOURCES
     src/ops/op_linear.cpp
@@ -44,11 +40,6 @@ set(WORKER_PC_API_SOURCES
     src/api/llm_engine.cpp
 )
 
-set(WORKER_PC_NETWORK_SOURCES
-    src/network/rpc_server.cpp
-    src/network/worker_service.cpp
-)
-
 add_library(worker_pc_core STATIC
     ${WORKER_PC_OPS_SOURCES}
     ${WORKER_PC_BACKEND_SOURCES}
@@ -60,7 +51,6 @@ set_target_properties(worker_pc_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 target_include_directories(worker_pc_core PUBLIC
     include
-    ${CMAKE_CURRENT_SOURCE_DIR}/../common/include
 )
 
 target_compile_definitions(worker_pc_core PUBLIC
@@ -126,12 +116,4 @@ if(BUILD_WORKER_PC_APPS)
 
     add_executable(worker_pc_gpu_probe src/gpu_probe.cpp)
     target_link_libraries(worker_pc_gpu_probe PRIVATE worker_pc_core)
-endif()
-
-if(BUILD_WORKER_PC_RPC)
-    add_executable(worker_pc_rpc_server
-        src/worker_rpc_server.cpp
-        ${WORKER_PC_NETWORK_SOURCES}
-    )
-    target_link_libraries(worker_pc_rpc_server PRIVATE worker_pc_core pthread)
 endif()

@@ -28,10 +28,9 @@ pybind11 模块与 Python 版本绑定：换解释器（比如系统 python3.14�
 
 | 产物 | 在哪构建 | 用途 |
 |---|---|---|
-| `worker/install/*` | PC 交叉编译 | 板端内核与原生 RPC server |
+| `worker/install/*` | PC 交叉编译 | 板端内核与单板诊断 CLI |
 | `pc_engine*.so` | PC 本机 | PC 参考实现、本地开发 |
 | `rk3588_engine.so` | PC 交叉编译 | 板端 Ray 的 pybind11 模块 |
-| `scheduler/build/*` | PC 本机或交叉 | C++ 调度器与 token 驱动 |
 
 ### 2.1 worker（aarch64）
 
@@ -41,7 +40,7 @@ export GCC_COMPILER=aarch64-linux-gnu   # 脚本找不到编译器时设置
 ./build-linux.sh
 ```
 
-产物在 `worker/install/`：`qwen2_demo`、`qwen2_chat`、`worker_rpc_server`、`librknnrt.so`。
+产物在 `worker/install/`：`qwen2_demo`、`qwen2_chat`、`probe_matmul_w8`、`librknnrt.so`。
 
 ### 2.2 PC binding
 
@@ -75,7 +74,7 @@ cmake --build bindings/build-rk3588 -j4
 cmake --build worker/build/aarch64-pic -j$(nproc)
 
 aarch64-linux-gnu-g++ -O3 -fPIC -std=gnu++17 -shared \
-  -I bindings/include -I worker/include -I common/include \
+  -I bindings/include -I worker/include \
   -I worker/lib/rknpu2/runtime/Linux/librknn_api/include \
   -I worker/lib/rknpu2/fp16/include \
   -I <pybind11>/include \
@@ -98,13 +97,6 @@ aarch64-linux-gnu-g++ -O3 -fPIC -std=gnu++17 -shared \
 ```
 
 board1 和 board2 都要更新 `rk3588_engine.so`（stage actor 在 board2 上跑）。
-
-### 2.4 scheduler（可选）
-
-```bash
-cmake -S scheduler -B scheduler/build -DSCHEDULER_USE_WORKER_CORE=OFF
-cmake --build scheduler/build -j4
-```
 
 ## 3. 模型准备
 
@@ -150,7 +142,7 @@ python3 scripts/split_safetensors.py \
 ├── root/matmul/worker_test/
 │   ├── Qwen2.5-3B/{model.safetensors, config.json, rk3588_serve.json, tokenizer.json}
 │   ├── Qwen1.5B/{...}
-│   ├── qwen2_demo / qwen2_chat / worker_rpc_server
+│   ├── qwen2_demo / qwen2_chat / probe_matmul_w8
 │   └── librknnrt.so
 └── opt/
     ├── rk3588-ray/{python, ray_runtime}
@@ -261,35 +253,7 @@ PYTHONPATH=bindings/python python3 ray_runtime/generate_request.py \
 
 PC 上 `--target pc` 使用 `pc_engine`；`--device gpu` 需要构建时启用 CUDA，否则回退 CPU。
 
-## 9. 原生 RPC 链路（无 Python）
-
-board1：
-
-```bash
-sleep infinity | ./worker_rpc_server --mode head  --layer-begin 0  --layer-end 4  Qwen2.5-3B 0.0.0.0:5001 > head.log 2>&1 &
-sleep infinity | ./worker_rpc_server --mode stage --layer-begin 4  --layer-end 24 Qwen2.5-3B 0.0.0.0:5002 > stage.log 2>&1 &
-```
-
-board2：
-
-```bash
-sleep infinity | ./worker_rpc_server --mode tail --layer-begin 24 --layer-end 36 Qwen2.5-3B 0.0.0.0:5004 > tail.log 2>&1 &
-```
-
-board1 驱动：
-
-```bash
-./distributed_token_demo \
-  --head 127.0.0.1:5001 \
-  --stage 127.0.0.1:5002 \
-  --tail <board2-ip>:5004 \
-  --max-new 32 \
-  --tokens 151644 8948 198
-```
-
-`--tokens` 必须放在最后，其后的参数全部按 token id 解析。worker 会阻塞在 stdin，后台启动必须加 `sleep infinity |`。
-
-## 10. 排障
+## 9. 排障
 
 | 现象 | 处理 |
 |---|---|
@@ -297,7 +261,7 @@ board1 驱动：
 | `librknnrt.so: cannot open shared object file` | 把所在目录加入 `LD_LIBRARY_PATH` |
 | `failed to allocate handle` / `Too many open files` | `ulimit -n 4096`；仍失败重启板子；用 `RKLLM_LM_HEAD_BACKEND=CPU` 判断是否 lm_head 内存问题 |
 | `./build-linux.sh` 报"请设置 GCC_COMPILER" | `export GCC_COMPILER=aarch64-linux-gnu` |
-| 后台进程立刻退出 | 加 `sleep infinity \|`，worker 读 stdin |
+| 后台进程立刻退出 | 加 `sleep infinity \|`，`qwen2_chat` 等进程读 stdin |
 | 首次加载很慢 | 3B 权重和量化耗时；tail 通常最慢，等日志就绪再发请求 |
 | prefill 刷 `[ShardedNpuLinear] shard forward failed` | 已知回退：SplitK 在 M>1 时逐行重算，输出正确 |
 | `ActorAlreadyExistsError` | 先 `stop_worker.py` 或 `ray stop`，再重新创建 |

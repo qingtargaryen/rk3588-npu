@@ -18,7 +18,6 @@ set(FP16_INC      "${RKNN_SDK_ROOT}/fp16/include")
 # 源文件里用 "ops/op_rmsnorm.h" 这样的带前缀路径
 include_directories(
     include
-    ${CMAKE_CURRENT_SOURCE_DIR}/../common/include
     ${RKNN_INC}
     ${FP16_INC}
 )
@@ -51,7 +50,7 @@ set(API_SOURCES
 )
 
 # ---------- 汇总成一个「核心静态库」worker_core ----------
-# 给不同入口（qwen2_demo / qwen2_chat / worker_rpc_server / 工具）共享编译
+# 给不同入口（qwen2_demo / qwen2_chat / 工具）共享编译
 add_library(worker_core STATIC
     ${OPS_SOURCES}
     ${BACKEND_SOURCES}
@@ -61,7 +60,6 @@ add_library(worker_core STATIC
 
 target_include_directories(worker_core PUBLIC
     include
-    ${CMAKE_CURRENT_SOURCE_DIR}/../common/include
     ${RKNN_INC}
     ${FP16_INC}
 )
@@ -89,13 +87,6 @@ if(BUILD_WORKER_APPS)
     add_executable(qwen2_chat src/chat_main.cpp)
     target_link_libraries(qwen2_chat PRIVATE worker_core)
 
-    # ---------- 入口 3：worker_rpc_server（RPC 服务版）----------
-    add_executable(worker_rpc_server
-        src/worker_rpc_server.cpp
-        src/network/worker_service.cpp
-        src/network/rpc_server.cpp
-    )
-    target_link_libraries(worker_rpc_server PRIVATE worker_core pthread)
 endif()
 
 # ---------- 工具：验证 RKNN 低比特 matmul 支持 ----------
@@ -104,7 +95,7 @@ target_link_libraries(probe_matmul_w8 PRIVATE worker_core)
 
 # ---------- install ----------
 if(BUILD_WORKER_APPS)
-    install(TARGETS qwen2_demo qwen2_chat worker_rpc_server
+    install(TARGETS qwen2_demo qwen2_chat
             DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}/install)
 endif()
 

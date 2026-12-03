@@ -5,7 +5,7 @@
 ## 1. 分层
 
 ```text
-入口层    qwen2_demo / qwen2_chat / worker_rpc_server
+入口层    qwen2_demo / qwen2_chat（单板诊断 CLI）
    │
 API 层    LLMEngine（generate / forward_tokens_to_hidden /
    │      forward_hidden_states / forward_hidden_to_token）
@@ -19,7 +19,7 @@ API 层    LLMEngine（generate / forward_tokens_to_hidden /
 Core      half.h | data_types.h | model_config.h
 ```
 
-依赖只向下：`core ← backend ← ops ← model ← api ← 入口`。`network/` 是入口之上的薄封装，只做协议解码、模式校验和转发。
+依赖只向下：`core ← backend ← ops ← model ← api ← 入口`。内核不依赖任何网络或传输代码。
 
 ## 2. 实际目录
 
@@ -32,15 +32,14 @@ worker/
 │   ├── backend/   cpu_linear.h  npu_linear.h  npu_linear_w8.h
 │   │              sharded_npu_linear.h
 │   ├── model/     kv_cache.h  qwen2_model.h  transformer_layer.h  weight_loader.h
-│   ├── api/       generation_config.h  llm_engine.h
-│   └── network/   rpc_client.h  rpc_server.h  worker_service.h
+│   └── api/       generation_config.h  llm_engine.h
 ├── src/
 │   ├── ops/       op_linear.cpp  op_attention.cpp  op_rmsnorm.cpp ...
 │   ├── backend/   cpu_linear.cpp  npu_linear.cpp  npu_linear_w8.cpp
 │   │              sharded_npu_linear.cpp
 │   ├── model/     qwen2_model.cpp  kv_cache.cpp  weight_loader.cpp
 │   ├── api/       llm_engine.cpp
-│   ├── main.cpp   chat_main.cpp   worker_rpc_server.cpp
+│   ├── main.cpp   chat_main.cpp
 │   └── tools/     probe_matmul_w8.cpp
 ├── build-linux.sh
 └── CMakeLists.txt
@@ -158,7 +157,7 @@ struct PartitionConfig {
 ## 8. worker / worker-pc / bindings
 
 ```text
-worker/       板端内核：NPU 后端 + 原生 RPC server
+worker/       板端内核：NPU 后端 + 单板诊断 CLI
 worker-pc/    PC 内核：CPU / CUDA 后端，API 与 worker 对齐
 bindings/     pybind11：把两套内核包装成 runtime.create_engine(target)
 ```

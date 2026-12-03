@@ -25,12 +25,10 @@ HTTP / OpenAI SDK / 网页
 
 | 目录 | 内容 |
 |---|---|
-| `worker/` | RK3588 推理内核、NPU 后端、原生 RPC server |
+| `worker/` | RK3588 推理内核、NPU 后端、单板诊断 CLI |
 | `worker-pc/` | PC 侧 CPU / CUDA 参考实现 |
 | `bindings/` | pybind11 模块：`pc_engine`、`rk3588_engine` |
 | `ray_runtime/` | Ray actor、HTTP 网关、客户端与压测工具 |
-| `scheduler/` | C++ 调度器与原生 RPC 驱动（备用链路） |
-| `common/` | 板间 RPC 协议 `distributed/protocol.h` |
 | `models/` | 模型目录、按板切片、`rk3588_serve.json`（大文件不入库） |
 | `scripts/` | safetensors 合并 / 切分、环境脚本 |
 | `docs/` | 新文档（01–07）；`docs/archive/` 为历史文档存档 |
@@ -89,7 +87,7 @@ curl http://board1:8000/v1/chat/completions \
 |---|---|
 | [01-overview.md](docs/01-overview.md) | 定位、硬件约束、能力边界、术语 |
 | [02-architecture.md](docs/02-architecture.md) | 推理内核分层、CPU/NPU 分工、KV、后端 |
-| [03-distributed.md](docs/03-distributed.md) | 双板流水线、协议、Ray 与原生 RPC |
+| [03-distributed.md](docs/03-distributed.md) | 双板流水线、Ray 编排与切分 |
 | [04-deploy.md](docs/04-deploy.md) | 构建、切片、板端启动、排障 |
 | [05-api.md](docs/05-api.md) | OpenAI 兼容接口与客户端 |
 | [06-performance.md](docs/06-performance.md) | 实测数据、profiling 与优化结论 |

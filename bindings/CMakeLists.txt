@@ -48,7 +48,6 @@ if(BUILD_PC_PYTHON)
     target_include_directories(pc_engine PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/../worker-pc/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/../common/include
     )
 
     target_link_libraries(pc_engine PRIVATE
@@ -75,7 +74,6 @@ if(BUILD_RK3588_PYTHON)
     target_include_directories(rk3588_engine PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/../worker/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/../common/include
         ${RK3588_PYTHON_INCLUDE_DIR}
         ${RK3588_PYTHON_CONFIG_INCLUDE_DIR}
         ${pybind11_INCLUDE_DIRS}
