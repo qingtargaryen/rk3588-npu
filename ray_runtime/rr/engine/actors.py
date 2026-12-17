@@ -898,6 +898,10 @@ class DistributedPipelineActor:
         input_ids: list[int],
         max_new_tokens: int = 16,
         stop_tokens: list[int] | None = None,
+        temperature: float = 0.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        seed: int = -1,
     ) -> dict:
         """逐 token 拆解耗时：计算（actor 内部）vs 传输/调度（pipeline 侧差值）。
 
@@ -905,8 +909,11 @@ class DistributedPipelineActor:
           - 不使用 session / KV 复用，先 reset 再跑；
           - 每个 step 记录每段的 compute_ms / wall_ms / rpc_ms；
           - 额外测一次空调用（metadata）作为 RPC 基线。
+          - temperature<=0 为贪心（默认）；>0 时 tail 走
+            hidden_to_token_sampled_profiled，支持 top_k/top_p/seed。
         """
         stop_set = set(stop_tokens or [151645, 151643])
+        sampling = _sampling_params(temperature, top_k, top_p, seed)
         self._reset_pipeline_state()
 
         def rtt(actor) -> float:
@@ -944,8 +951,13 @@ class DistributedPipelineActor:
                                       "bytes": len(hidden) * 2})
             record["stages"] = stage_records
 
-            token_id, compute_ms, wall_ms, rpc_ms = _timed_pair(
-                self._tail.hidden_to_token_profiled.remote(hidden, seq, pos_base))
+            if sampling is None:
+                token_id, compute_ms, wall_ms, rpc_ms = _timed_pair(
+                    self._tail.hidden_to_token_profiled.remote(hidden, seq, pos_base))
+            else:
+                token_id, compute_ms, wall_ms, rpc_ms = _timed_pair(
+                    self._tail.hidden_to_token_sampled_profiled.remote(
+                        hidden, seq, pos_base, **sampling))
             record["tail"] = {"compute_ms": compute_ms, "wall_ms": wall_ms,
                               "rpc_ms": rpc_ms, "bytes": 8}
             record["token_id"] = token_id
@@ -969,6 +981,7 @@ class DistributedPipelineActor:
             "baseline_rtt_ms": baseline,
             "actor_name": self._actor_name,
             "num_stages": len(self._stages),
+            "sampling": sampling,
         }
 
     def shutdown(self) -> None:

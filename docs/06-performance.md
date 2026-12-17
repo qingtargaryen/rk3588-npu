@@ -98,6 +98,9 @@ tail 在板内完成 softmax / top-k / top-p，logits 不跨板。
 
 ## 9. 复现
 
+固定变量、可重复的 decode 基线（固定 prompt、3 次中位数、CPU/NPU 切换、远程 API）
+见 [08-baseline.md](08-baseline.md)。
+
 ```bash
 # 板端 / PC：引擎侧分阶段计时
 RKLLM_PROFILE=1 ./qwen2_demo <model_dir> <token ids...>

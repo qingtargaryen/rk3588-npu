@@ -54,6 +54,19 @@ int main(int argc, char* argv[]) {
     std::vector<int> input_ids;
     for (int i = 2; i < argc; ++i) input_ids.push_back(std::atoi(argv[i]));
 
+    // 可选：只加载部分层，用于单板调试/分片验证。
+    //   RKLLM_DEMO_LAYER_BEGIN=0 RKLLM_DEMO_LAYER_END=4 ./qwen2_demo ...
+    LLMEngine::PartitionConfig partition;
+    bool has_partition = false;
+    if (const char* b = std::getenv("RKLLM_DEMO_LAYER_BEGIN")) {
+        partition.layer_begin = std::atoi(b);
+        has_partition = true;
+    }
+    if (const char* e = std::getenv("RKLLM_DEMO_LAYER_END")) {
+        partition.layer_end = std::atoi(e);
+        has_partition = true;
+    }
+
     std::printf("[build] matmul-api A8W8(INT8xINT8->INT32) path available\n");
     std::printf("模型目录: %s\n", model_dir.c_str());
     std::printf("输入 token 数量: %d\n", (int)input_ids.size());
@@ -64,7 +77,10 @@ int main(int argc, char* argv[]) {
 
     std::printf("\n开始加载模型...\n");
     int64_t t0 = now_us();
-    if (!engine.load(model_dir)) {
+    const bool loaded = has_partition
+        ? engine.load(model_dir, BackendKind::kNpu, partition)
+        : engine.load(model_dir);
+    if (!loaded) {
         std::fprintf(stderr, "模型加载失败\n");
         return 1;
     }

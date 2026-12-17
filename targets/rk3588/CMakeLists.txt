@@ -26,6 +26,8 @@ include_directories(
 # ---------- 按层收集源文件 ----------
 set(OPS_SOURCES
     src/ops/op_linear.cpp
+    src/ops/op_attention_npu.cpp
+    src/ops/op_rope_npu.cpp
 )
 
 set(BACKEND_SOURCES
@@ -90,13 +92,39 @@ endif()
 add_executable(probe_matmul_w8 src/tools/probe_matmul_w8.cpp)
 target_link_libraries(probe_matmul_w8 PRIVATE worker_core)
 
+# ---------- 工具：测量 attention GEMM 上 NPU 的代价 ----------
+# 只依赖 CPU attention/softmax + rknn_matmul，不拉整个 worker_core，
+# 方便在没有完整模型目录的板子上直接编译。
+add_executable(probe_attention_npu
+    src/tools/probe_attention_npu.cpp
+    src/ops/op_attention_npu.cpp
+    src/ops/op_rope_npu.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../core/src/ops/op_attention.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../core/src/ops/op_softmax.cpp
+)
+target_include_directories(probe_attention_npu PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../core/include
+    ${RKNN_INC}
+    ${FP16_INC}
+)
+if(BUILD_WITH_RKNN)
+    target_link_directories(probe_attention_npu PRIVATE ${RKNN_LIB})
+    target_link_libraries(probe_attention_npu PRIVATE rknnrt m pthread)
+else()
+    target_link_libraries(probe_attention_npu PRIVATE m pthread)
+endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+    target_compile_options(probe_attention_npu PRIVATE
+        -O3 -ffast-math -march=armv8.2-a+fp16)
+endif()
+
 # ---------- install ----------
 if(BUILD_WORKER_APPS)
     install(TARGETS qwen2_demo qwen2_chat
             DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}/install)
 endif()
 
-install(TARGETS probe_matmul_w8
+install(TARGETS probe_matmul_w8 probe_attention_npu
         DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}/install)
 
 if(BUILD_WITH_RKNN)

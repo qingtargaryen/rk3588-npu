@@ -45,6 +45,12 @@ def parse_args():
     parser.add_argument("--max-new-tokens", type=int, default=24)
     parser.add_argument("--warmup", type=int, default=0,
                         help="先跑一次这么多个 token 的热身请求（结果不计入）")
+    parser.add_argument("--temperature", type=float, default=0.0,
+                        help="<=0 为贪心；>0 开启随机采样")
+    parser.add_argument("--top-k", type=int, default=0, help="top-k，0 表示不限制")
+    parser.add_argument("--top-p", type=float, default=1.0, help="top-p，1.0 表示不限制")
+    parser.add_argument("--seed", type=int, default=-1,
+                        help=">=0 时同 seed + 同 prompt 可复现采样")
     parser.add_argument("--json", action="store_true", help="额外打印原始 JSON")
     add_runtime_args(parser)
     return parser.parse_args()
@@ -177,15 +183,30 @@ def main() -> None:
     prompt = " ".join(args.prompt) if args.prompt else "你好，简单介绍一下你自己"
     input_ids = tokenizer.encode(build_chatml(args.system, prompt)).ids
     print(f"prompt: {prompt!r} ({len(input_ids)} token)")
+    sampling_mode = (
+        f"temperature={args.temperature} top_k={args.top_k} "
+        f"top_p={args.top_p} seed={args.seed}"
+        if args.temperature > 0 else "greedy"
+    )
+    print(f"sampling: {sampling_mode}")
+
+    sampling_kwargs = {
+        "temperature": args.temperature,
+        "top_k": args.top_k,
+        "top_p": args.top_p,
+        "seed": args.seed,
+    }
 
     if args.warmup > 0:
         print(f"热身 {args.warmup} token ...", flush=True)
         ray.get(actor.profile_run.remote(input_ids, args.warmup,
-                                         list(DEFAULT_STOP_TOKENS)))
+                                         list(DEFAULT_STOP_TOKENS),
+                                         **sampling_kwargs))
 
     started = time.time()
     result = ray.get(actor.profile_run.remote(
-        input_ids, args.max_new_tokens, list(DEFAULT_STOP_TOKENS)))
+        input_ids, args.max_new_tokens, list(DEFAULT_STOP_TOKENS),
+        **sampling_kwargs))
     client_ms = (time.time() - started) * 1000.0
 
     print_steps(result["steps"])

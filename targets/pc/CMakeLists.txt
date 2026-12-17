@@ -19,6 +19,8 @@ include_directories(
 set(WORKER_PC_OPS_SOURCES
     src/ops/op_linear.cpp
     src/ops/op_attention_cuda_stub.cpp
+    src/ops/op_attention_npu.cpp
+    src/ops/op_rope_npu.cpp
 )
 
 set(WORKER_PC_BACKEND_SOURCES

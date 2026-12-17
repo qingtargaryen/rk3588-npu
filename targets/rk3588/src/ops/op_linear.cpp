@@ -20,7 +20,14 @@ namespace {
 
 constexpr int64_t kDefaultShardMinOps = 3000000LL;
 constexpr int kDefaultShardMinN = 16;
+// 3B 实测（RKLLM_NPU_AUTOTUNE=1）：
+//   qkv    K=2048 N=2560: 单核 ~1.00 ms，三核 ~0.86 ms
+//   o_proj K=2048 N=2048: 单核 ~0.85 ms，三核 ~0.74 ms
+// 三核分片快约 15–18%。默认保持旧行为（阈值 4096，qkv/o_proj 单核），
+// 设置 RKLLM_NPU_SHARD_QKV_OPROJ=1 后阈值降到 2048，让 qkv/o_proj 也走三核；
+// gate_up / down / lm_head 在两种阈值下都会命中三核。
 constexpr int kDefaultShardMinLargeDim = 4096;
+constexpr int kQkvOprojShardMinLargeDim = 2048;
 constexpr int64_t kAutotuneMinOps = 3000000LL;
 constexpr int64_t kAutotuneMaxOps = 50000000LL;
 
@@ -91,21 +98,32 @@ int shard_min_n() {
     return (int)parsed;
 }
 
-int shard_min_large_dim() {
-    const char* v = std::getenv("RKLLM_NPU_SHARD_MIN_LARGE_DIM");
-    if (!v || v[0] == '\0') {
-        return kDefaultShardMinLargeDim;
-    }
+bool qkv_oproj_sharding_enabled() {
+    const char* v = std::getenv("RKLLM_NPU_SHARD_QKV_OPROJ");
+    if (!v || v[0] == '\0') return false;
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 ||
+           std::strcmp(v, "ON") == 0 || std::strcmp(v, "true") == 0 ||
+           std::strcmp(v, "TRUE") == 0;
+}
 
-    char* end = nullptr;
-    long parsed = std::strtol(v, &end, 10);
-    if (end == v || parsed <= 0) {
+int shard_min_large_dim() {
+    // 显式数值优先（高级覆盖）；否则由 0/1 开关决定。
+    const char* v = std::getenv("RKLLM_NPU_SHARD_MIN_LARGE_DIM");
+    if (v && v[0] != '\0') {
+        char* end = nullptr;
+        long parsed = std::strtol(v, &end, 10);
+        if (end != v && parsed > 0) {
+            return (int)parsed;
+        }
         std::fprintf(stderr,
                      "[LinearPlanner] invalid RKLLM_NPU_SHARD_MIN_LARGE_DIM=%s, use %d\n",
                      v, kDefaultShardMinLargeDim);
         return kDefaultShardMinLargeDim;
     }
-    return (int)parsed;
+    if (qkv_oproj_sharding_enabled()) {
+        return kQkvOprojShardMinLargeDim;
+    }
+    return kDefaultShardMinLargeDim;
 }
 
 bool autotune_enabled() {

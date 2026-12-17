@@ -50,6 +50,20 @@ def add_runtime_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     return parser
 
 
+def _rkllm_env_vars() -> dict[str, str]:
+    """透传所有 RKLLM_* 开关给 driver/actor。
+
+    三个性能优化点默认全关，由环境变量分别显式打开：
+      RKLLM_ATTN_NPU=1              decode attention 走 NPU（默认 0）
+      RKLLM_ROPE_NPU=1              decode RoPE 走 NPU（默认 0，实验）
+      RKLLM_NPU_SHARD_QKV_OPROJ=1   qkv/o_proj 三核分片（阈值 4096->2048，默认 0）
+    其余如 RKLLM_ATTN_NPU_MIN_LEN / RKLLM_ATTN_NPU_CAP / RKLLM_PROFILE /
+    RKLLM_NPU_AUTOTUNE / RKLLM_NPU_SHARD_MIN_LARGE_DIM 等也一并透传。
+    """
+    return {key: value for key, value in os.environ.items()
+            if key.startswith("RKLLM_") and value}
+
+
 def init_ray(address: str | None, namespace: str,
              object_store_memory_mb: int = DEFAULT_OBJECT_STORE_MEMORY_MB,
              logging_level: int | None = None) -> None:
@@ -59,6 +73,7 @@ def init_ray(address: str | None, namespace: str,
         value = os.environ.get(key)
         if value:
             env_vars[key] = value
+    env_vars.update(_rkllm_env_vars())
     # 让 Ray worker 也能 import rr.*：驱动脚本所在目录不一定在 PYTHONPATH 里。
     rr_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     py_path = env_vars.get("PYTHONPATH", "")
@@ -90,11 +105,12 @@ def build_actor_options(target: str, device: str, detached: bool = True, gpu_fra
     }
     if detached:
         options["lifetime"] = "detached"
-    # 把 RKLLM_PROFILE 透传给 Ray actor 进程；actor 由 raylet 拉起，
-    # 不会继承 driver 的环境变量，不显式传就收不到 engine 的 [profile] 输出。
-    profile = os.environ.get("RKLLM_PROFILE")
-    if profile:
-        options["runtime_env"] = {"env_vars": {"RKLLM_PROFILE": profile}}
+    # actor 由 raylet 拉起，不会继承 driver 的环境变量，也不保证继承
+    # ray.init 的 job runtime_env；RKLLM_* 开关必须显式放进 actor runtime_env，
+    # 否则 engine 收不到 RKLLM_PROFILE / RKLLM_ATTN_NPU 等配置。
+    rkllm_env = _rkllm_env_vars()
+    if rkllm_env:
+        options["runtime_env"] = {"env_vars": rkllm_env}
     # Only the pc target currently participates in Ray GPU resource scheduling.
     # rk3588 workers use the board-local NPU/CPU backend selection inside the engine
     # and should not request Ray GPU slots.

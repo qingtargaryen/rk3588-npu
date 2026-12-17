@@ -3,9 +3,79 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
+#include <fstream>
+#include <string>
 #include <sys/time.h>
 #include <vector>
+
+namespace {
+
+// 极简 config.json 读取：只认当前 Qwen2 系列的固定字段。
+// 不做完整 JSON 解析，避免为 demo 引入依赖。
+bool json_field(const std::string& text, const char* key, std::string& out) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t p = text.find(needle);
+    if (p == std::string::npos) return false;
+    p = text.find(':', p + needle.size());
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < text.size() &&
+           (text[p] == ' ' || text[p] == '\t' || text[p] == '\n' || text[p] == '\r')) {
+        ++p;
+    }
+    size_t e = p;
+    while (e < text.size() && text[e] != ',' && text[e] != '}' &&
+           text[e] != '\n' && text[e] != '\r') {
+        ++e;
+    }
+    out = text.substr(p, e - p);
+    return !out.empty();
+}
+
+bool json_int(const std::string& text, const char* key, int& out) {
+    std::string v;
+    if (!json_field(text, key, v)) return false;
+    try { out = std::stoi(v); } catch (...) { return false; }
+    return true;
+}
+
+bool json_float(const std::string& text, const char* key, float& out) {
+    std::string v;
+    if (!json_field(text, key, v)) return false;
+    try { out = std::stof(v); } catch (...) { return false; }
+    return true;
+}
+
+// 读 model_dir/config.json 覆盖默认结构参数。
+bool load_qwen2_config(const std::string& model_dir, Qwen2Config& cfg) {
+    std::ifstream f(model_dir + "/config.json");
+    if (!f) return false;
+    const std::string text((std::istreambuf_iterator<char>(f)),
+                           std::istreambuf_iterator<char>());
+    if (text.empty()) return false;
+
+    json_int(text, "hidden_size", cfg.hidden_size);
+    json_int(text, "num_hidden_layers", cfg.num_hidden_layers);
+    json_int(text, "num_attention_heads", cfg.num_attention_heads);
+    json_int(text, "num_key_value_heads", cfg.num_kv_heads);
+    json_int(text, "intermediate_size", cfg.intermediate_size);
+    json_int(text, "vocab_size", cfg.vocab_size);
+    json_int(text, "max_position_embeddings", cfg.max_position);
+    json_float(text, "rms_norm_eps", cfg.rms_norm_eps);
+    json_float(text, "rope_theta", cfg.rope_theta);
+
+    int head_dim = 0;
+    if (json_int(text, "head_dim", head_dim) && head_dim > 0) {
+        cfg.head_dim = head_dim;
+    } else if (cfg.num_attention_heads > 0 && cfg.hidden_size > 0) {
+        cfg.head_dim = cfg.hidden_size / cfg.num_attention_heads;
+    }
+    return true;
+}
+
+}  // namespace
 
 static int64_t now_us() {
     struct timeval tv;

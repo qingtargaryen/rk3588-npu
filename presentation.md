@@ -19,6 +19,16 @@ RMSNorm(CPU)
 
 一句话版本：NPU 只做线性层（qkv、o_proj、gate_up、down_proj、lm_head），其余全部在 CPU。
 
+# 性能实验开关（默认全关，用环境变量分别打开）
+
+| 开关 | 默认 | 打开后 | 实测 |
+|---|---|---|---|
+| `RKLLM_ATTN_NPU=1` | 0（CPU attention） | decode attention 的 QKᵀ/score@V 走 NPU（native KV） | 978 token decode 513.4 → 465.3 ms/token |
+| `RKLLM_ROPE_NPU=1` | 0（CPU RoPE） | decode RoPE 走 NPU（实验） | 更慢：+16.5 ms/token，不建议 |
+| `RKLLM_NPU_SHARD_QKV_OPROJ=1` | 0（阈值 4096，qkv/o_proj 单核） | 阈值降到 2048，qkv/o_proj 走 NPU 三核 | qkv 1.00 → 0.86 ms，o_proj 0.85 → 0.74 ms（每层） |
+
+`ray_common.py` 会把所有 `RKLLM_*` 环境变量透传给 Ray actor；基线脚本 `tmp/run_baseline.sh` 用 `ATTN=1` / `ROPE=1` / `SHARD=1` 分别对应上面三个开关。
+
 # RoPE向量化
 
 Qwen2.5-3B，36 层，16+2 头，head_dim 128，decode，单位 ms/token。

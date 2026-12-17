@@ -4,6 +4,8 @@
 #include "model/transformer_layer.h"
 #include "model/kv_cache.h"
 #include "ops/op_linear.h"
+#include "ops/op_attention_npu.h"
+#include "ops/op_rope_npu.h"
 
 #ifdef WORKER_PC_ENABLE_CUDA
 #include "backend/gpu_kv_cache.h"
@@ -127,6 +129,12 @@ private:
     std::vector<float>                              lm_logits_f32_;
 
     KVCache kv_cache_;
+    // decode attention 的 NPU 加速（仅板端；PC 工厂返回 nullptr）。
+    // native K/V 缓存由 op 内部按层维护，这里只保存容量上限。
+    std::unique_ptr<IAttentionDecodeNpu> attn_npu_;
+    int attn_npu_cap_ = 0;
+    // decode RoPE 的 NPU 实验路径（默认关闭，RKLLM_ROPE_NPU=1 启用）
+    std::unique_ptr<IRopeDecodeNpu> rope_npu_;
 #ifdef WORKER_PC_ENABLE_CUDA
     GpuKvCache gpu_kv_cache_;
 #endif

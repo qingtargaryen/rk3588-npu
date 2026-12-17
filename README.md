@@ -33,7 +33,7 @@ HTTP / OpenAI SDK / 网页
 | `models/` | 纯数据：权重、`config.json`、tokenizer、按板切片（大文件不入库） |
 | `scripts/` | safetensors 合并 / 切分、模型下载与结构检查、环境脚本 |
 | `tests/` | `tests/golden/`：PC CPU 参考基线 |
-| `docs/` | 新文档（01–07）；`docs/archive/` 为历史文档存档 |
+| `docs/` | 新文档（01–08）；`docs/archive/` 为历史文档存档 |
 
 ## 快速开始
 
@@ -102,6 +102,7 @@ curl http://board1:8000/v1/chat/completions \
 | [05-api.md](docs/05-api.md) | OpenAI 兼容接口与客户端 |
 | [06-performance.md](docs/06-performance.md) | 实测数据、profiling 与优化结论 |
 | [07-roadmap.md](docs/07-roadmap.md) | vLLM-shaped 重构的目标架构与里程碑 |
+| [08-baseline.md](docs/08-baseline.md) | 固定 decode 测试基线：操作方式、参考值、远程 API |
 
 ## 已知边界
 

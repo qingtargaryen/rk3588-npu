@@ -5,6 +5,8 @@
 #include "ops/op_cast.h"
 #include "ops/op_embedding.h"
 #include "ops/op_attention.h"
+#include "ops/op_attention_npu.h"
+#include "ops/op_rope_npu.h"
 
 #include "core/half.h"
 
@@ -600,6 +602,9 @@ void Qwen2Model::destroy() {
     std::vector<uint16_t>().swap(embed_tokens_);
     std::vector<float>().swap(norm_weight_);
     kv_cache_ = KVCache();
+    if (attn_npu_) { attn_npu_->destroy(); attn_npu_.reset(); }
+    if (rope_npu_) { rope_npu_->destroy(); rope_npu_.reset(); }
+    attn_npu_cap_ = 0;
 #ifdef WORKER_PC_ENABLE_CUDA
     gpu_kv_cache_.destroy();
 #endif
@@ -614,6 +619,7 @@ void Qwen2Model::destroy() {
 
 void Qwen2Model::reset_kv_cache() {
     kv_cache_.reset();
+    if (attn_npu_) attn_npu_->reset();
 #ifdef WORKER_PC_ENABLE_CUDA
     gpu_kv_cache_.reset();
 #endif
@@ -626,6 +632,7 @@ Qwen2Model::KvState Qwen2Model::snapshot_kv_state() const {
 }
 
 bool Qwen2Model::restore_kv_state(const KvState& state) {
+    if (attn_npu_) attn_npu_->reset();
     return kv_cache_.restore(state.kv_cache);
 }
 
@@ -735,6 +742,27 @@ bool Qwen2Model::load(const std::string& model_dir,
 
         // ---- 每层 ----
         layers_.resize(static_cast<size_t>(layer_end - layer_begin));
+
+        // ---- decode attention 的 NPU 加速 ----
+        // 仅 NPU 后端尝试；env 关闭或工厂不可用时 attn_npu_ 为空，
+        // 主路径自动回落到 CPU op_attention_decode。
+        if (is_npu_backend(backend)) {
+            rope_npu_ = make_rope_decode_npu();
+            attn_npu_ = make_attention_decode_npu();
+            if (attn_npu_) {
+                const char* cap_env = std::getenv("RKLLM_ATTN_NPU_CAP");
+                long parsed = cap_env ? std::strtol(cap_env, nullptr, 10) : 4096L;
+                int cap = (parsed > 0) ? (int)parsed : 4096;
+                cap = std::min(cap, c.max_position);
+                if (cap > 0) {
+                    attn_npu_cap_ = cap;
+                    std::printf("[load] attention NPU decode enabled (cap=%d)\n",
+                                attn_npu_cap_);
+                } else {
+                    attn_npu_.reset();
+                }
+            }
+        }
         for (int i = layer_begin; i < layer_end; ++i) {
             std::unique_ptr<TransformerLayer> L(new TransformerLayer());
             std::string pfx = "model.layers." + std::to_string(i) + ".";
@@ -1032,10 +1060,18 @@ void Qwen2Model::execute_loaded_layers(float* hidden, int seq, int pos_base) {
                 const int abs_pos = pos_base + sidx;
                 const float* cos_row = rope_cos_.data() + (size_t)abs_pos * half;
                 const float* sin_row = rope_sin_.data() + (size_t)abs_pos * half;
-                apply_rope_cached(S.q.data() + sidx * H,
-                                  S.k.data() + sidx * c.kv_dim(),
-                                  c.num_attention_heads, c.num_kv_heads, c.head_dim,
-                                  cos_row, sin_row);
+                bool rope_done = false;
+                if (seq == 1 && rope_npu_) {
+                    rope_done = rope_npu_->forward(
+                        S.q.data(), S.k.data(), cos_row, sin_row, abs_pos,
+                        c.num_attention_heads, c.num_kv_heads, c.head_dim);
+                }
+                if (!rope_done) {
+                    apply_rope_cached(S.q.data() + sidx * H,
+                                      S.k.data() + sidx * c.kv_dim(),
+                                      c.num_attention_heads, c.num_kv_heads, c.head_dim,
+                                      cos_row, sin_row);
+                }
             }
         });
 
@@ -1097,8 +1133,18 @@ void Qwen2Model::execute_loaded_layers(float* hidden, int seq, int pos_base) {
             }
 #endif
             if (seq == 1) {
-                op_attention_decode(S.q.data(), kc, vc, S.attn_out.data(),
-                                    total_len, c.num_attention_heads, c.num_kv_heads, c.head_dim);
+                bool attn_done = false;
+                if (attn_npu_ && total_len <= attn_npu_cap_) {
+                    attn_done = attn_npu_->forward(
+                        S.q.data(), kc, vc, li, attn_npu_cap_,
+                        S.attn_out.data(), total_len,
+                        c.num_attention_heads, c.num_kv_heads, c.head_dim);
+                }
+                if (!attn_done) {
+                    op_attention_decode(S.q.data(), kc, vc, S.attn_out.data(),
+                                        total_len, c.num_attention_heads,
+                                        c.num_kv_heads, c.head_dim);
+                }
             } else {
                 op_attention(S.q.data(), kc, vc, S.attn_out.data(),
                              seq, total_len, c.num_attention_heads, c.num_kv_heads, c.head_dim,
@@ -1286,10 +1332,18 @@ int Qwen2Model::forward_internal(const std::vector<int>& tokens) {
                 const int abs_pos = pos + sidx;
                 const float* cos_row = rope_cos_.data() + (size_t)abs_pos * half;
                 const float* sin_row = rope_sin_.data() + (size_t)abs_pos * half;
-                apply_rope_cached(S.q.data() + sidx * H,
-                                  S.k.data() + sidx * kv_dim,
-                                  n_heads, n_kv_heads, head_dim,
-                                  cos_row, sin_row);
+                bool rope_done = false;
+                if (seq == 1 && rope_npu_) {
+                    rope_done = rope_npu_->forward(
+                        S.q.data(), S.k.data(), cos_row, sin_row, abs_pos,
+                        n_heads, n_kv_heads, head_dim);
+                }
+                if (!rope_done) {
+                    apply_rope_cached(S.q.data() + sidx * H,
+                                      S.k.data() + sidx * kv_dim,
+                                      n_heads, n_kv_heads, head_dim,
+                                      cos_row, sin_row);
+                }
             }
         });
 
@@ -1311,8 +1365,17 @@ int Qwen2Model::forward_internal(const std::vector<int>& tokens) {
         S.attn_out.resize((size_t)seq * H);
         profile_block(prof.attention_us, [&]() {
             if (seq == 1) {
-                op_attention_decode(S.q.data(), kc, vc, S.attn_out.data(),
-                                    total_len, n_heads, n_kv_heads, head_dim);
+                bool attn_done = false;
+                if (attn_npu_ && total_len <= attn_npu_cap_) {
+                    attn_done = attn_npu_->forward(
+                        S.q.data(), kc, vc, li, attn_npu_cap_,
+                        S.attn_out.data(), total_len,
+                        n_heads, n_kv_heads, head_dim);
+                }
+                if (!attn_done) {
+                    op_attention_decode(S.q.data(), kc, vc, S.attn_out.data(),
+                                        total_len, n_heads, n_kv_heads, head_dim);
+                }
             } else {
                 op_attention(S.q.data(), kc, vc, S.attn_out.data(),
                              seq, total_len, n_heads, n_kv_heads, head_dim,
