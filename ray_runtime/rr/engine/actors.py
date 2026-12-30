@@ -10,6 +10,40 @@ from runtime import create_engine
 from rr.common.model_spec import load_model_config
 
 
+_DMC_GOVERNOR_PATH = "/sys/class/devfreq/dmc/governor"
+
+
+def _set_dmc_governor(governor: str) -> None:
+    """把本节点 DMC 调频策略切到指定值；写失败只提示，不影响推理。"""
+    try:
+        with open(_DMC_GOVERNOR_PATH, "r") as handle:
+            current = handle.read().strip()
+        if current == governor:
+            return
+        with open(_DMC_GOVERNOR_PATH, "w") as handle:
+            handle.write(governor + "\n")
+        print(f"[ray/dmc] {_DMC_GOVERNOR_PATH}: {current} -> {governor}", flush=True)
+    except OSError as exc:
+        print(f"[ray/dmc] set governor={governor} failed: {exc}", flush=True)
+
+
+def _enable_inference_dmc() -> None:
+    """推理期间固定 DMC，避免 ondemand 在 head/tail 交替的空档掉到 528MHz。"""
+    active = os.environ.get("RKLLM_DMC_GOVERNOR", "performance").strip()
+    if active and active != "keep":
+        _set_dmc_governor(active)
+
+
+def _restore_idle_dmc() -> None:
+    """actor 正常退出时恢复空闲调频策略；RKLLM_DMC_GOVERNOR=keep 可关闭。"""
+    active = os.environ.get("RKLLM_DMC_GOVERNOR", "performance").strip()
+    if not active or active == "keep":
+        return
+    idle = os.environ.get("RKLLM_DMC_IDLE_GOVERNOR", "dmc_ondemand").strip()
+    if idle and idle != active:
+        _set_dmc_governor(idle)
+
+
 def _resolve_model_config(model_dir: str) -> dict | None:
     """model_dir/config.json -> 引擎结构参数；缺文件时返回 None 走 C++ 默认值。"""
     config = load_model_config(model_dir)
@@ -139,6 +173,7 @@ class FullModelWorkerActor:
         self._actor_name = actor_name
         self._pid = os.getpid()
         self._request_count = 0
+        _enable_inference_dmc()
         self._engine = create_engine(target)
         self._model_config = _resolve_model_config(model_dir)
         self._engine.load(model_dir, device, config=self._model_config)
@@ -274,6 +309,7 @@ class FullModelWorkerActor:
 
     def shutdown(self) -> None:
         self._engine.destroy()
+        _restore_idle_dmc()
 
 
 @ray.remote(max_concurrency=1)
@@ -292,6 +328,7 @@ class HeadWorkerActor:
         self._device = device
         self._actor_name = actor_name
         self._pid = os.getpid()
+        _enable_inference_dmc()
         self._engine = create_engine(target)
         self._model_config = _resolve_model_config(model_dir)
         self._engine.load(model_dir, device, layer_begin, layer_end, True, False,
@@ -349,6 +386,7 @@ class HeadWorkerActor:
 
     def shutdown(self) -> None:
         self._engine.destroy()
+        _restore_idle_dmc()
 
 
 @ray.remote(max_concurrency=1)
@@ -367,6 +405,7 @@ class StageWorkerActor:
         self._device = device
         self._actor_name = actor_name
         self._pid = os.getpid()
+        _enable_inference_dmc()
         self._engine = create_engine(target)
         self._model_config = _resolve_model_config(model_dir)
         self._engine.load(model_dir, device, layer_begin, layer_end, False, False,
@@ -424,6 +463,7 @@ class StageWorkerActor:
 
     def shutdown(self) -> None:
         self._engine.destroy()
+        _restore_idle_dmc()
 
 
 @ray.remote(max_concurrency=1)
@@ -442,6 +482,7 @@ class TailWorkerActor:
         self._device = device
         self._actor_name = actor_name
         self._pid = os.getpid()
+        _enable_inference_dmc()
         self._engine = create_engine(target)
         self._model_config = _resolve_model_config(model_dir)
         self._engine.load(model_dir, device, layer_begin, layer_end, False, True,
@@ -508,6 +549,7 @@ class TailWorkerActor:
 
     def shutdown(self) -> None:
         self._engine.destroy()
+        _restore_idle_dmc()
 
 
 @ray.remote(max_concurrency=1)
@@ -620,7 +662,9 @@ class DistributedPipelineActor:
         current_input = list(input_ids)
         prompt_len = len(input_ids)
 
-        for _step in range(max_new_tokens):
+        # max_new_tokens <= 0：不限制生成长度，只靠 stop token 停止。
+        step = 0
+        while max_new_tokens <= 0 or step < max_new_tokens:
             # pos_offset 是已经在 KV cache 里的前缀长度（多轮续聊时非 0）：
             # head 侧用 kv_cache.cur_pos()，stage/tail 侧靠这个 pos_base 定位，
             # 两边必须一致，否则 RoPE 位置错位。
@@ -635,6 +679,7 @@ class DistributedPipelineActor:
             )
             generated_ids.append(token_id)
             yield token_id, hop_ms
+            step += 1
             if token_id in stop_set:
                 break
             current_input = [token_id]
@@ -932,7 +977,9 @@ class DistributedPipelineActor:
         current_input = list(input_ids)
         prompt_len = len(current_input)
 
-        for step in range(max_new_tokens):
+        # max_new_tokens <= 0：不限制生成长度，只靠 stop token 停止。
+        step = 0
+        while max_new_tokens <= 0 or step < max_new_tokens:
             pos_base = prompt_len + len(generated_ids) - len(current_input)
             seq = len(current_input)
             record: dict = {"step": step, "input_tokens": seq, "pos_base": pos_base}
@@ -971,6 +1018,7 @@ class DistributedPipelineActor:
             steps.append(record)
 
             generated_ids.append(token_id)
+            step += 1
             if token_id in stop_set:
                 break
             current_input = [token_id]

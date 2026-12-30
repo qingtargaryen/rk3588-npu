@@ -10,13 +10,17 @@
 
 接口：
     GET  /health
-    POST /run       {"attn":0,"rope":0,"shard":0,"runs":3,"reps":30,
+    POST /run       {"attn":0,"attnmc":0,"rope":0,"shard":0,"qkvrope":0,"runs":3,"reps":30,
                      "min_len":256,"skip_restart":false,
-                     "temperature":0,"top_k":0,"top_p":1.0,"seed":-1}
-                     # 三个优化开关默认全关（0），可任意组合由 1 打开：
-                     #   attn  -> RKLLM_ATTN_NPU               decode attention 走 NPU
-                     #   rope  -> RKLLM_ROPE_NPU               decode RoPE 走 NPU
-                     #   shard -> RKLLM_NPU_SHARD_QKV_OPROJ=1  qkv/o_proj 三核分片
+                     "temperature":0,"top_k":0,"top_p":1.0,"seed":-1,
+                     "w8":0,"w8_scope":"gate_up","w8_layers":"",
+                     "a8w8_neon":0,"a8w8_hadamard":0}
+                     # 优化开关默认全关（0），可任意组合由 1 打开：
+                     #   attn    -> RKLLM_ATTN_NPU                decode attention 走 NPU
+                     #   attnmc  -> RKLLM_ATTN_NPU_MULTICORE     0=单核, 1=2核KV-head, 3=3核q-head分片
+                     #   rope    -> RKLLM_ROPE_NPU                decode RoPE 走 NPU
+                     #   shard   -> RKLLM_NPU_SHARD_QKV_OPROJ=1   qkv/o_proj 三核分片
+                     #   qkvrope -> RKLLM_QKV_ROPE_RKNN=1         decode QKV+bias+RoPE 走 RKNN 子图
                      # 采样：temperature<=0 贪心（默认）；>0 开启随机采样，
                      #       top_k=0/top_p=1.0 不限制，seed>=0 可复现
                      # 兼容旧字段 mode=cpu|npu（等价于 rope=0|1）
@@ -70,8 +74,15 @@ def _run_job(job: dict) -> None:
     env["MIN_LEN"] = str(job["min_len"])
     env["REPS"] = str(job["reps"])
     env["ATTN"] = str(job["attn"])
+    env["ATTNMC"] = str(job["attnmc"])
     env["ROPE"] = str(job["rope"])
     env["SHARD"] = str(job["shard"])
+    env["QKVROPE"] = str(job["qkvrope"])
+    env["W8"] = str(job["w8"])
+    env["W8_SCOPE"] = str(job["w8_scope"])
+    env["W8_LAYERS"] = str(job["w8_layers"])
+    env["A8W8_NEON"] = str(job["a8w8_neon"])
+    env["A8W8_HADAMARD"] = str(job["a8w8_hadamard"])
     env["TEMP"] = str(job["temperature"])
     env["TOPK"] = str(job["top_k"])
     env["TOPP"] = str(job["top_p"])
@@ -151,12 +162,16 @@ class Handler(BaseHTTPRequestHandler):
         legacy_rope = 1 if mode == "npu" else 0
         try:
             attn = int(body.get("attn", 0))
+            attnmc = int(body.get("attnmc", 0))
             rope = int(body.get("rope", legacy_rope))
             shard = int(body.get("shard", 0))
+            qkvrope = int(body.get("qkvrope", 0))
         except (TypeError, ValueError):
-            return self._send(400, {"error": "attn/rope/shard must be 0 or 1"})
-        if attn not in (0, 1) or rope not in (0, 1) or shard not in (0, 1):
-            return self._send(400, {"error": "attn/rope/shard must be 0 or 1"})
+            return self._send(400, {"error": "attn/rope/shard/qkvrope must be 0 or 1"})
+        if (attn not in (0, 1) or attnmc not in (0, 1, 3) or rope not in (0, 1)
+                or shard not in (0, 1) or qkvrope not in (0, 1)):
+            return self._send(
+                400, {"error": "attn/rope/shard/qkvrope must be 0 or 1; attnmc must be 0/1/3"})
         try:
             temperature = float(body.get("temperature", 0.0))
             top_k = int(body.get("top_k", 0))
@@ -169,8 +184,15 @@ class Handler(BaseHTTPRequestHandler):
         job = {
             "id": uuid.uuid4().hex[:12],
             "attn": attn,
+            "attnmc": attnmc,
             "rope": rope,
             "shard": shard,
+            "qkvrope": qkvrope,
+            "w8": int(body.get("w8", 0)),
+            "w8_scope": str(body.get("w8_scope", "gate_up")),
+            "w8_layers": str(body.get("w8_layers", "")),
+            "a8w8_neon": int(body.get("a8w8_neon", 0)),
+            "a8w8_hadamard": int(body.get("a8w8_hadamard", 0)),
             "temperature": temperature,
             "top_k": top_k,
             "top_p": top_p,

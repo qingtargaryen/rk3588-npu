@@ -7,6 +7,7 @@
 #include "ops/op_attention.h"
 #include "ops/op_attention_npu.h"
 #include "ops/op_rope_npu.h"
+#include "ops/op_qkv_rope_rknn.h"
 
 #include "core/half.h"
 
@@ -335,6 +336,14 @@ static bool is_npu_backend(LinearBackend backend) {
            backend == LinearBackend::NPU_SHARDED;
 }
 
+static bool qkv_rope_rknn_enabled() {
+    const char* v = std::getenv("RKLLM_QKV_ROPE_RKNN");
+    if (!v || v[0] == '\0') return false;
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 ||
+           std::strcmp(v, "ON") == 0 || std::strcmp(v, "npu") == 0 ||
+           std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0;
+}
+
 static LinearBackend select_lm_head_backend() {
     const char* v = std::getenv("RKLLM_LM_HEAD_BACKEND");
     if (!v || v[0] == '\0') {
@@ -604,6 +613,10 @@ void Qwen2Model::destroy() {
     kv_cache_ = KVCache();
     if (attn_npu_) { attn_npu_->destroy(); attn_npu_.reset(); }
     if (rope_npu_) { rope_npu_->destroy(); rope_npu_.reset(); }
+    for (auto& op : qkv_rope_rknn_) {
+        if (op) op->destroy();
+    }
+    qkv_rope_rknn_.clear();
     attn_npu_cap_ = 0;
 #ifdef WORKER_PC_ENABLE_CUDA
     gpu_kv_cache_.destroy();
@@ -742,6 +755,7 @@ bool Qwen2Model::load(const std::string& model_dir,
 
         // ---- 每层 ----
         layers_.resize(static_cast<size_t>(layer_end - layer_begin));
+        qkv_rope_rknn_.resize(static_cast<size_t>(layer_end - layer_begin));
 
         // ---- decode attention 的 NPU 加速 ----
         // 仅 NPU 后端尝试；env 关闭或工厂不可用时 attn_npu_ 为空，
@@ -771,6 +785,24 @@ bool Qwen2Model::load(const std::string& model_dir,
             std::fflush(stdout);
 
             L->input_layernorm = load_tensor_f32(sf_path, meta.at(pfx + "input_layernorm.weight"));
+
+            // 可选：decode QKV+bias+RoPE 的 RKNN 编译子图（默认关闭）
+            if (is_npu_backend(backend) && qkv_rope_rknn_enabled()) {
+                const char* dir_env = std::getenv("RKLLM_QKV_ROPE_RKNN_DIR");
+                std::string rknn_path = dir_env && dir_env[0]
+                    ? std::string(dir_env) + "/layer_" + std::to_string(i) + ".rknn"
+                    : model_dir + "/rknn_qkv_rope/layer_" + std::to_string(i) + ".rknn";
+                if (std::FILE* fp = std::fopen(rknn_path.c_str(), "rb")) {
+                    std::fclose(fp);
+                    std::unique_ptr<IQkvRopeRknn> op = make_qkv_rope_rknn(rknn_path);
+                    if (op) {
+                        qkv_rope_rknn_[static_cast<size_t>(i - layer_begin)] = std::move(op);
+                    } else {
+                        std::fprintf(stderr,
+                                     "[load] layer %d qkv-rope-rknn init failed, fallback\n", i);
+                    }
+                }
+            }
 
             if (is_npu_backend(backend)) {
                 if (!init_fused_qkv_linear(L->qkv_proj, backend,
@@ -1007,6 +1039,26 @@ void Qwen2Model::execute_loaded_layers(float* hidden, int seq, int pos_base) {
                               S.npu_in.data(), seq, H, c.rms_norm_eps);
         });
 
+        ensure_rope_cache(total_len);
+        S.q.resize((size_t)seq * H);
+        S.k.resize((size_t)seq * c.kv_dim());
+        S.v.resize((size_t)seq * c.kv_dim());
+        bool qkv_rope_done = false;
+        if (seq == 1 && qkv_rope_rknn_[li]) {
+            const int half = c.head_dim / 2;
+            const float* cos_row = rope_cos_.data() + (size_t)pos_base * half;
+            const float* sin_row = rope_sin_.data() + (size_t)pos_base * half;
+            profile_block(prof.qkv_proj_us, [&]() {
+                qkv_rope_done = qkv_rope_rknn_[li]->forward(
+                    S.npu_in.data(), cos_row, sin_row,
+                    S.q.data(), S.k.data(), S.v.data());
+            });
+            if (!qkv_rope_done) {
+                std::fprintf(stderr,
+                             "[qkv-rope-rknn] layer %d forward failed, fallback cpu\n", li);
+            }
+        }
+        if (!qkv_rope_done) {
         profile_block(prof.qkv_proj_us, [&]() {
         S.q.resize((size_t)seq * H);
         S.k.resize((size_t)seq * c.kv_dim());
@@ -1052,9 +1104,11 @@ void Qwen2Model::execute_loaded_layers(float* hidden, int seq, int pos_base) {
             }
         }
         });
+        }
 
         ensure_rope_cache(total_len);
         profile_block(prof.rope_us, [&]() {
+            if (qkv_rope_done) return;
             const int half = c.head_dim / 2;
             for (int sidx = 0; sidx < seq; ++sidx) {
                 const int abs_pos = pos_base + sidx;
@@ -1281,6 +1335,23 @@ int Qwen2Model::forward_internal(const std::vector<int>& tokens) {
         S.q.resize((size_t)seq * H);
         S.k.resize((size_t)seq * kv_dim);
         S.v.resize((size_t)seq * kv_dim);
+        ensure_rope_cache(total_len);
+        bool qkv_rope_done = false;
+        if (seq == 1 && qkv_rope_rknn_[li]) {
+            const int half = head_dim / 2;
+            const float* cos_row = rope_cos_.data() + (size_t)pos * half;
+            const float* sin_row = rope_sin_.data() + (size_t)pos * half;
+            profile_block(prof.qkv_proj_us, [&]() {
+                qkv_rope_done = qkv_rope_rknn_[li]->forward(
+                    S.npu_in.data(), cos_row, sin_row,
+                    S.q.data(), S.k.data(), S.v.data());
+            });
+            if (!qkv_rope_done) {
+                std::fprintf(stderr,
+                             "[qkv-rope-rknn] layer %d forward failed, fallback cpu\n", li);
+            }
+        }
+        if (!qkv_rope_done) {
         profile_block(prof.qkv_proj_us, [&]() {
             if (L.qkv_proj) {
                 const int qkv_dim = H + kv_dim * 2;
@@ -1323,10 +1394,12 @@ int Qwen2Model::forward_internal(const std::vector<int>& tokens) {
                 }
             }
         });
+        }
 
         // ---- 3. RoPE (CPU) ----
         ensure_rope_cache(total_len);
         profile_block(prof.rope_us, [&]() {
+            if (qkv_rope_done) return;
             const int half = head_dim / 2;
             for (int sidx = 0; sidx < seq; ++sidx) {
                 const int abs_pos = pos + sidx;

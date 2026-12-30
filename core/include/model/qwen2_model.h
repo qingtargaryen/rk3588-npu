@@ -6,6 +6,7 @@
 #include "ops/op_linear.h"
 #include "ops/op_attention_npu.h"
 #include "ops/op_rope_npu.h"
+#include "ops/op_qkv_rope_rknn.h"
 
 #ifdef WORKER_PC_ENABLE_CUDA
 #include "backend/gpu_kv_cache.h"
@@ -135,6 +136,8 @@ private:
     int attn_npu_cap_ = 0;
     // decode RoPE 的 NPU 实验路径（默认关闭，RKLLM_ROPE_NPU=1 启用）
     std::unique_ptr<IRopeDecodeNpu> rope_npu_;
+    // decode QKV+bias+RoPE 的 RKNN 编译子图（默认关闭，RKLLM_QKV_ROPE_RKNN=1 启用）
+    std::vector<std::unique_ptr<IQkvRopeRknn>> qkv_rope_rknn_;
 #ifdef WORKER_PC_ENABLE_CUDA
     GpuKvCache gpu_kv_cache_;
 #endif

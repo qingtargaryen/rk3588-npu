@@ -240,17 +240,49 @@ bool npu_int8_for_context(int K, int N, int layer_idx, const char* role) {
     }
 
     const bool has_role = role && role[0] != '\0';
-    const bool is_gate_up = has_role ? std::strcmp(role, "gate_up") == 0
-                                     : (K == 1536 && N == 17920);
+    auto role_is = [&](const char* name) {
+        return has_role && std::strcmp(role, name) == 0;
+    };
+    const bool is_gate_up = has_role
+        ? (role_is("gate_up") || role_is("gate") || role_is("up"))
+        : (K == 1536 && N == 17920);
+    const bool is_down = role_is("down");
+    const bool is_qkv = role_is("qkv") || role_is("q_proj") ||
+                        role_is("k_proj") || role_is("v_proj");
+    const bool is_o_proj = role_is("o_proj");
+    const bool is_lm_head = role_is("lm_head");
+
     const char* scope = std::getenv("RKLLM_NPU_INT8_SCOPE");
-    if (!scope || scope[0] == '\0') {
-        return is_gate_up;
-    }
-    if (std::strcmp(scope, "gate_up") == 0) {
+    if (!scope || scope[0] == '\0' || std::strcmp(scope, "gate_up") == 0) {
         return is_gate_up;
     }
     if (std::strcmp(scope, "off") == 0 || std::strcmp(scope, "none") == 0) {
         return false;
+    }
+    if (std::strcmp(scope, "all") == 0) {
+        return is_gate_up || is_down || is_qkv || is_o_proj || is_lm_head;
+    }
+    if (std::strcmp(scope, "mlp") == 0) {
+        return is_gate_up || is_down;
+    }
+    if (std::strcmp(scope, "attn") == 0) {
+        return is_qkv || is_o_proj;
+    }
+    if (std::strcmp(scope, "attn_mlp") == 0 ||
+        std::strcmp(scope, "attn+mlp") == 0) {
+        return is_qkv || is_o_proj || is_gate_up || is_down;
+    }
+    if (std::strcmp(scope, "qkv") == 0) {
+        return is_qkv;
+    }
+    if (std::strcmp(scope, "o_proj") == 0) {
+        return is_o_proj;
+    }
+    if (std::strcmp(scope, "down") == 0) {
+        return is_down;
+    }
+    if (std::strcmp(scope, "lm_head") == 0) {
+        return is_lm_head;
     }
     std::fprintf(stderr,
                  "[LinearPlanner] unknown RKLLM_NPU_INT8_SCOPE=%s, use gate_up\n",
@@ -292,6 +324,10 @@ bool force_shard_for_shape(int K, int N) {
     }
     if (std::strcmp(scope, "attn") == 0) {
         return is_qkv || is_o_proj;
+    }
+    if (std::strcmp(scope, "attn_mlp") == 0 ||
+        std::strcmp(scope, "attn+mlp") == 0) {
+        return is_qkv || is_o_proj || is_gate_up || is_down;
     }
     if (std::strcmp(scope, "mlp") == 0) {
         return is_gate_up || is_down;

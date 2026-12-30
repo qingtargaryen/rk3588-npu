@@ -64,6 +64,37 @@ void fill_f16(std::vector<uint16_t>& v, int seed) {
 
 int align_up(int x, int a) { return (x + a - 1) / a * a; }
 
+bool parse_attn_core_mask(rknn_core_mask* out) {
+    const char* v = std::getenv("RKLLM_ATTN_NPU_CORE_MASK");
+    if (!v || v[0] == '\0' || std::strcmp(v, "auto") == 0 ||
+        std::strcmp(v, "0") == 0) {
+        return false;
+    }
+    if (std::strcmp(v, "all") == 0 || std::strcmp(v, "0_1_2") == 0 ||
+        std::strcmp(v, "7") == 0) {
+        *out = RKNN_NPU_CORE_0_1_2;
+        return true;
+    }
+    if (std::strcmp(v, "0_1") == 0 || std::strcmp(v, "3") == 0) {
+        *out = RKNN_NPU_CORE_0_1;
+        return true;
+    }
+    if (std::strcmp(v, "core0") == 0 || std::strcmp(v, "1") == 0) {
+        *out = RKNN_NPU_CORE_0;
+        return true;
+    }
+    if (std::strcmp(v, "core1") == 0 || std::strcmp(v, "2") == 0) {
+        *out = RKNN_NPU_CORE_1;
+        return true;
+    }
+    if (std::strcmp(v, "core2") == 0 || std::strcmp(v, "4") == 0) {
+        *out = RKNN_NPU_CORE_2;
+        return true;
+    }
+    std::fprintf(stderr, "[probe] unknown RKLLM_ATTN_NPU_CORE_MASK=%s, use AUTO\n", v);
+    return false;
+}
+
 // 一个 f16 matmul context + A/B/C 缓冲
 struct NpuMatmul {
     rknn_matmul_ctx    ctx = 0;
@@ -98,6 +129,14 @@ struct NpuMatmul {
             std::printf("    [npu] create M=%d K=%d N=%d layout=%d failed: %d\n",
                         M, K, N, layout, ret);
             return false;
+        }
+        rknn_core_mask core_mask = RKNN_NPU_CORE_AUTO;
+        if (parse_attn_core_mask(&core_mask)) {
+            int cm_ret = rknn_matmul_set_core_mask(ctx, core_mask);
+            if (cm_ret < 0) {
+                std::printf("    [npu] set_core_mask(%d) failed: %d\n",
+                            (int)core_mask, cm_ret);
+            }
         }
 
         t0 = probe_now_us();

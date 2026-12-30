@@ -14,8 +14,10 @@
 | 轮次 | 3 次，取中位数；首 token 不计 |
 | 客户端 | 只跑一个 bench，板上没有其他请求 |
 | Attention | 开关 `ATTN=0/1`（`RKLLM_ATTN_NPU`），**默认 0 关** |
+| Attention 多核 | 开关 `ATTNMC=0/1`（`RKLLM_ATTN_NPU_MULTICORE`，需 `ATTN=1`），**默认 0 关** |
 | RoPE | 开关 `ROPE=0/1`（`RKLLM_ROPE_NPU`），**默认 0 关** |
 | qkv/o_proj 三核分片 | 开关 `SHARD=0/1`（`RKLLM_NPU_SHARD_QKV_OPROJ`），**默认 0 关**（阈值 4096） |
+| QKV+bias+RoPE RKNN 子图 | 开关 `QKVROPE=0/1`（`RKLLM_QKV_ROPE_RKNN`），**默认 0 关** |
 | 版本 | 记录 `rk3588_engine.so` 的 md5 |
 
 prompt 固定生成命令（脚本里内置）：
@@ -33,8 +35,15 @@ yes "You are Qwen, created by Alibaba Cloud. You are a helpful assistant." \
 | 环境变量 | 映射到引擎 env | 默认 | 作用 |
 |---|---|---:|---|
 | `ATTN` | `RKLLM_ATTN_NPU` | `0` | `1` 开启 decode attention NPU |
+| `ATTNMC` | `RKLLM_ATTN_NPU_MULTICORE` | `0` | `1` = 2核（KV head 分 core0/1）；`3` = 3核（q-head 3/3/2 分 core0/1/2，实验）；需 `ATTN=1` |
 | `ROPE` | `RKLLM_ROPE_NPU` | `0` | `1` 开启 decode RoPE NPU（实验，更慢） |
 | `SHARD` | `RKLLM_NPU_SHARD_QKV_OPROJ` + `RKLLM_NPU_SHARD_MIN_LARGE_DIM` | `0` | `1` 把分片阈值降到 2048，qkv/o_proj 走三核 |
+| `QKVROPE` | `RKLLM_QKV_ROPE_RKNN` | `0` | `1` 开启 decode QKV+bias+RoPE 的 RKNN 编译子图 |
+| `W8` | `RKLLM_NPU_WEIGHT_DTYPE=int8` | `0` | `1` 开启 A8W8 量化线性层 |
+| `W8_SCOPE` | `RKLLM_NPU_INT8_SCOPE` | `gate_up` | 量化范围：`gate_up/qkv/o_proj/attn/down/mlp/attn_mlp/lm_head/all/off` |
+| `W8_LAYERS` | `RKLLM_NPU_INT8_LAYERS` | 空 | 按层筛选量化，如 `4-23` / `all` |
+| `A8W8_NEON` | `RKLLM_A8W8_NEON_QUANT` | `0` | `1` 用 NEON 做输入量化 |
+| `A8W8_HADAMARD` | `RKLLM_A8W8_HADAMARD` | `0` | `1` 用 Hadamard 变换改善 W8 精度（额外 CPU 开销） |
 | `TEMP` | `bench_pipeline.py --temperature` | `0` | `>0` 开启随机采样；`0` 贪心 |
 | `TOPK` | `--top-k` | `0` | 0 不限制候选数 |
 | `TOPP` | `--top-p` | `1.0` | 1.0 不限制 |
@@ -59,9 +68,17 @@ SHARD=1 chroot /root/22_04_rootfs /bin/bash /root/run_baseline.sh 3      # 001
 ```
 
 - `ATTN=1` → `RKLLM_ATTN_NPU=1`：decode attention 走 NPU（默认 0，走 CPU）；
+- `ATTNMC=1` → `RKLLM_ATTN_NPU_MULTICORE=1`：attention NPU 拆 2 个 KV head 到 core0/core1 两线程并行（`rknn_matmul` 组合核掩码不支持，改用 2 个单核 context；需 `ATTN=1`）；
+- `ATTNMC=3` → `RKLLM_ATTN_NPU_MULTICORE=3`：3 核实验路径——每个 KV head 的 8 个 q head 拆成 3/3/2，三个 worker 各处理所有 KV head 的一个 head 分片并绑 core0/1/2；实测比 2 核慢（重复读 K/V + 更多 launch），仅保留作实验；
 - `ROPE=1` → `RKLLM_ROPE_NPU=1`：decode RoPE 走 NPU（默认 0；实验路径，预期更慢，见 `tmp/10-rope-npu-experiment.md`）；
 - `SHARD=1` → `RKLLM_NPU_SHARD_QKV_OPROJ=1`：把大维度分片阈值从 4096 降到 2048，qkv/o_proj 默认走三核（默认 0，旧行为单核）；
   - 高级覆盖仍可用 `RKLLM_NPU_SHARD_MIN_LARGE_DIM=<数值>`（显式数值优先于 0/1 开关）；
+- `QKVROPE=1` → `RKLLM_QKV_ROPE_RKNN=1`：decode 时该层 QKV 投影 + bias + RoPE 走 RKNN 编译子图
+  `<model_dir>/rknn_qkv_rope/layer_<i>.rknn`（每层一个），替代原 qkv NPU 线性层 + CPU bias/RoPE；
+  - 仅 decode（seq=1）走子图，prefill 仍走原路径；文件缺失/初始化/运行失败自动回落原路径；
+  - `.rknn` 文件由 `scripts/convert_qkv_rope_rknn.py` 离线生成（板端 chroot 已装 RKNN-Toolkit2 venv：`/opt/rknn-toolkit-venv`）；
+  - 目录覆盖：`RKLLM_QKV_ROPE_RKNN_DIR=<dir>`；
+  - 多板时 board1 需 `layer_0..3,24..35.rknn`，board2 需 `layer_4..23.rknn`；
 - 兼容旧写法：`run_baseline.sh cpu|npu [runs]` 等价于 `ROPE=0|1`；
 - `MIN_LEN` 控制 `RKLLM_ATTN_NPU_MIN_LEN`，默认 256；
 - `REPS` 控制 prompt 长度：30 -> ~498 token，60 -> ~978 token；
@@ -221,11 +238,17 @@ curl -s http://127.0.0.1:8090/health
 # 单独打开 attention NPU（100）
 ./scripts/benchctl.sh run '{"attn":1,"runs":3,"reps":30,"min_len":256,"skip_restart":false}'
 
+# attention NPU + 2 核 KV-head 并行（110）
+./scripts/benchctl.sh run '{"attn":1,"attnmc":1,"runs":3,"reps":30,"min_len":256,"skip_restart":false}'
+
 # 单独打开 RoPE NPU（010，预期更慢）
 ./scripts/benchctl.sh run '{"rope":1,"runs":3,"reps":30,"min_len":256,"skip_restart":false}'
 
 # 单独打开 qkv/o_proj 三核分片（001）
 ./scripts/benchctl.sh run '{"shard":1,"runs":3,"reps":30,"min_len":256,"skip_restart":false}'
+
+# 单独打开 QKV+bias+RoPE 的 RKNN 编译子图（0001）
+./scripts/benchctl.sh run '{"qkvrope":1,"runs":3,"reps":30,"min_len":256,"skip_restart":false}'
 
 # 长上下文 + 组合（attention NPU + 三核分片）
 ./scripts/benchctl.sh run '{"attn":1,"shard":1,"runs":3,"reps":60,"min_len":768,"skip_restart":false}'
@@ -249,7 +272,9 @@ curl -s http://127.0.0.1:8090/health
 - 同一个模型目录和切分；
 - 只用 `run_baseline.sh` 生成的 prompt，不要换文本；
 - 跑之前确认没有其他 HTTP/chat 请求；
-- 两种模式对比时，只有 `RKLLM_ATTN_NPU` 不同；
+- 优化开关 `ATTN/ROPE/SHARD/QKVROPE` 默认全关，对比时只改其中一个；
+- 采样参数 `TEMP/TOPK/TOPP/SEED` 在对比中保持不变（默认 `0/0/1.0/-1` 贪心）；
+- `QKVROPE=1` 开启前确认两块板都已有各自层范围的 `.rknn` 文件；
 - 板温/频率不完全可以控，所以至少 3 次取中位数；
 - CPU attention 是多线程的，受板上其他负载影响，单跑波动可达 ±25 ms；
   **不要用单次结果下结论**，至少 3 次看中位数；

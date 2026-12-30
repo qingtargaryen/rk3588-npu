@@ -22,11 +22,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -50,6 +54,65 @@ int env_int(const char* name, int fallback, int min_v, int max_v) {
     return (int)std::max<long>(min_v, std::min<long>(max_v, parsed));
 }
 
+// RKLLM_ATTN_NPU_CORE_MASK: 选择 attention NPU matmul 使用的核。
+// 支持名字：auto/0（默认 AUTO）、core0/core1/core2、0_1、0_1_2/all，
+// 以及 SDK 数字掩码 1/2/4/3/7。
+bool parse_attn_core_mask(rknn_core_mask* out) {
+    const char* v = std::getenv("RKLLM_ATTN_NPU_CORE_MASK");
+    if (!v || v[0] == '\0' || std::strcmp(v, "auto") == 0 ||
+        std::strcmp(v, "0") == 0) {
+        return false;
+    }
+    if (std::strcmp(v, "all") == 0 || std::strcmp(v, "0_1_2") == 0 ||
+        std::strcmp(v, "7") == 0) {
+        *out = RKNN_NPU_CORE_0_1_2;
+        return true;
+    }
+    if (std::strcmp(v, "0_1") == 0 || std::strcmp(v, "3") == 0) {
+        *out = RKNN_NPU_CORE_0_1;
+        return true;
+    }
+    if (std::strcmp(v, "core0") == 0 || std::strcmp(v, "1") == 0) {
+        *out = RKNN_NPU_CORE_0;
+        return true;
+    }
+    if (std::strcmp(v, "core1") == 0 || std::strcmp(v, "2") == 0) {
+        *out = RKNN_NPU_CORE_1;
+        return true;
+    }
+    if (std::strcmp(v, "core2") == 0 || std::strcmp(v, "4") == 0) {
+        *out = RKNN_NPU_CORE_2;
+        return true;
+    }
+    std::fprintf(stderr, "[attn-npu] unknown RKLLM_ATTN_NPU_CORE_MASK=%s, use AUTO\n", v);
+    return false;
+}
+
+// RKLLM_ATTN_NPU_MULTICORE:
+//   unset/0/off        -> 单核（原路径）
+//   1/on/true/2        -> 2 核：按 KV head 拆给 core0/core1
+//   3/all              -> 3 核：每个 KV head 的 8 个 Q head 再拆成 3/3/2，
+//                         三个 worker 各处理所有 KV head 的一个 head 分片，绑 core0/1/2
+int attn_multicore_mode() {
+    const char* v = std::getenv("RKLLM_ATTN_NPU_MULTICORE");
+    if (!v || v[0] == '\0') return 0;
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 ||
+        std::strcmp(v, "false") == 0) {
+        return 0;
+    }
+    if (std::strcmp(v, "3") == 0 || std::strcmp(v, "all") == 0 ||
+        std::strcmp(v, "ALL") == 0) {
+        return 3;
+    }
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "2") == 0 ||
+        std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0 ||
+        std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0) {
+        return 2;
+    }
+    std::fprintf(stderr, "[attn-npu] unknown RKLLM_ATTN_NPU_MULTICORE=%s, use single\n", v);
+    return 0;
+}
+
 // native B 的线性下标（元素，不是字节）
 inline size_t native_index(int k, int n, int K, int N) {
     (void)N;
@@ -66,7 +129,7 @@ struct MatmulIO {
     rknn_tensor_mem*   B = nullptr;
     rknn_tensor_mem*   C = nullptr;
 
-    bool init(int M, int K, int N) {
+    bool init(int M, int K, int N, int forced_core = -1) {
         info = rknn_matmul_info{};
         info.M             = M;
         info.K             = K;
@@ -80,6 +143,22 @@ struct MatmulIO {
         if (rknn_matmul_create(&ctx, &info, &attr) < 0) {
             ctx = 0;
             return false;
+        }
+        rknn_core_mask core_mask = RKNN_NPU_CORE_AUTO;
+        bool apply_mask = false;
+        if (forced_core >= 0) {
+            core_mask = forced_core == 0 ? RKNN_NPU_CORE_0
+                      : forced_core == 1 ? RKNN_NPU_CORE_1
+                      : RKNN_NPU_CORE_2;
+            apply_mask = true;
+        } else {
+            apply_mask = parse_attn_core_mask(&core_mask);
+        }
+        if (apply_mask) {
+            if (rknn_matmul_set_core_mask(ctx, core_mask) < 0) {
+                std::fprintf(stderr, "[attn-npu] set_core_mask(%d) failed\n",
+                             (int)core_mask);
+            }
         }
         // 顺序：先 B，再 A/C（实测反过来会静默输出 0）
         B = rknn_create_mem(ctx, attr.B.size);
@@ -128,22 +207,128 @@ struct MatmulIO {
 };
 
 struct Bucket {
+    static constexpr int kMaxWorkers = 3;
     int size = 0;
-    MatmulIO qk;
-    MatmulIO pv;
+    int workers = 1;
+    int mode = 0;
+    int head_start[kMaxWorkers] = {0, 0, 0};
+    int head_count[kMaxWorkers] = {0, 0, 0};
+    MatmulIO qk[kMaxWorkers];
+    MatmulIO pv[kMaxWorkers];
 
-    bool init(int bucket, int group, int head_dim) {
-        if (!qk.init(group, head_dim, bucket)) return false;
-        if (!pv.init(group, bucket, head_dim)) return false;
+    bool init(int bucket, int group, int head_dim, int multicore_mode) {
+        mode = multicore_mode;
+        workers = mode == 3 ? 3 : (mode == 2 ? 2 : 1);
+        if (mode == 3 && group < 3) {
+            mode = 0;
+            workers = 1;
+        }
+        if (mode == 3) {
+            const int base = group / 3;
+            const int rem = group % 3;
+            int cursor = 0;
+            for (int w = 0; w < 3; ++w) {
+                head_start[w] = cursor;
+                head_count[w] = base + (w < rem ? 1 : 0);
+                cursor += head_count[w];
+            }
+        } else {
+            for (int w = 0; w < workers; ++w) {
+                head_start[w] = 0;
+                head_count[w] = group;
+            }
+        }
+        for (int w = 0; w < workers; ++w) {
+            const int forced_core = (workers > 1) ? w : -1;
+            if (!qk[w].init(head_count[w], head_dim, bucket, forced_core)) return false;
+            if (!pv[w].init(head_count[w], bucket, head_dim, forced_core)) return false;
+        }
         size = bucket;
         return true;
     }
 
     void release() {
-        qk.release();
-        pv.release();
+        for (int w = 0; w < kMaxWorkers; ++w) {
+            qk[w].release();
+            pv[w].release();
+        }
         size = 0;
+        workers = 1;
+        mode = 0;
     }
+};
+
+// 常驻单工作线程：主线程处理 kv_head 0，worker 线程处理 kv_head 1。
+class AsyncWorker {
+public:
+    ~AsyncWorker() { stop(); }
+
+    void start() {
+        if (started_) return;
+        started_ = true;
+        thread_ = std::thread([this]() { loop(); });
+    }
+
+    void submit(std::function<void()> fn) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = std::move(fn);
+            done_ = false;
+            ++gen_;
+        }
+        cv_.notify_one();
+    }
+
+    void wait() {
+        if (!started_) return;
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [this]() { return done_; });
+        done_ = false;
+    }
+
+    void stop() {
+        if (!started_) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_.notify_one();
+        if (thread_.joinable()) thread_.join();
+        started_ = false;
+        stop_ = false;
+    }
+
+private:
+    void loop() {
+        uint64_t seen = 0;
+        while (true) {
+            std::function<void()> fn;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this, seen]() { return stop_ || gen_ != seen; });
+                if (stop_) return;
+                seen = gen_;
+                fn = std::move(fn_);
+            }
+            if (fn) fn();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                done_ = true;
+            }
+            cv_done_.notify_all();
+        }
+    }
+
+    std::thread thread_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable cv_done_;
+    std::function<void()> fn_;
+    uint64_t gen_ = 0;
+    bool started_ = false;
+    bool done_ = false;
+    bool stop_ = false;
 };
 
 // 每层的 native K/V 缓存
@@ -157,7 +342,8 @@ struct LayerNative {
 class NpuAttentionDecode : public IAttentionDecodeNpu {
 public:
     NpuAttentionDecode()
-        : min_len_(env_int("RKLLM_ATTN_NPU_MIN_LEN", 256, 0, 1 << 20)) {}
+        : min_len_(env_int("RKLLM_ATTN_NPU_MIN_LEN", 256, 0, 1 << 20)),
+          multicore_mode_(attn_multicore_mode()) {}
 
     ~NpuAttentionDecode() override { destroy(); }
 
@@ -181,7 +367,7 @@ public:
         int bucket = 64;
         while (bucket < total_len) bucket <<= 1;
 
-        Bucket* b = ensure_bucket(bucket, group, head_dim);
+        Bucket* b = ensure_bucket(bucket, group, head_dim, multicore_mode_);
         if (!b) {
             disabled_ = true;
             return false;
@@ -201,38 +387,39 @@ public:
         for (int i = 0; i < hidden; ++i) q_f16_[i] = f32_to_f16(q[i]);
         scores_.resize((size_t)n_heads * total_len);
 
-        // ---------- QK^T ----------
-        for (int g = 0; g < n_kv_heads; ++g) {
-            std::memcpy(b->qk.a(), q_f16_.data() + (size_t)g * group * head_dim,
-                        (size_t)group * head_dim * sizeof(uint16_t));
+        // 处理某个 (kv_head, q-head 分片)：QK^T -> CPU softmax -> score@V。
+        // idx 选择 MatmulIO context；多核模式下每个 context 绑定独立的 NPU 核。
+        auto process_slice = [&](int idx, int g, int head_start, int head_count) -> bool {
+            MatmulIO& qk = b->qk[idx];
+            MatmulIO& pv = b->pv[idx];
+            const int q_off = (g * group + head_start) * head_dim;
+            const int score_off = (g * group + head_start) * total_len;
+            const int out_off = (g * group + head_start) * head_dim;
 
+            // ---------- QK^T ----------
+            std::memcpy(qk.a(), q_f16_.data() + q_off,
+                        (size_t)head_count * head_dim * sizeof(uint16_t));
             const uint16_t* kn = lc.k.data() + (size_t)g * head_dim * bucket;
-            std::memcpy(b->qk.b(), kn, (size_t)head_dim * bucket * sizeof(uint16_t));
+            std::memcpy(qk.b(), kn, (size_t)head_dim * bucket * sizeof(uint16_t));
+            if (!qk.rebind_b() || rknn_matmul_run(qk.ctx) < 0) return false;
 
-            if (!b->qk.rebind_b() || rknn_matmul_run(b->qk.ctx) < 0) {
-                disabled_ = true;
-                return false;
-            }
-
-            const uint16_t* C = b->qk.c();
-            for (int h = 0; h < group; ++h) {
+            const uint16_t* C = qk.c();
+            for (int h = 0; h < head_count; ++h) {
                 const uint16_t* crow = C + (size_t)h * bucket;
-                float* srow = scores_.data() + (size_t)(g * group + h) * total_len;
+                float* srow = scores_.data() + score_off + (size_t)h * total_len;
                 for (int s = 0; s < total_len; ++s) {
                     srow[s] = f16_to_f32(crow[s]) * scale;
                 }
             }
-        }
 
-        // ---------- softmax（CPU） ----------
-        op_softmax(scores_.data(), n_heads, total_len);
+            // ---------- softmax（CPU）----------
+            op_softmax(scores_.data() + score_off, head_count, total_len);
 
-        // ---------- score @ V ----------
-        for (int g = 0; g < n_kv_heads; ++g) {
-            uint16_t* A = b->pv.a();
-            for (int h = 0; h < group; ++h) {
-                const float* src = scores_.data() +
-                                   (size_t)(g * group + h) * total_len;
+            // ---------- score @ V ----------
+            uint16_t* A = pv.a();
+            for (int h = 0; h < head_count; ++h) {
+                const float* src = scores_.data() + score_off +
+                                   (size_t)h * total_len;
                 uint16_t* dst = A + (size_t)h * bucket;
                 for (int s = 0; s < total_len; ++s) {
                     dst[s] = f32_to_f16(src[s]);
@@ -240,22 +427,64 @@ public:
                 std::memset(dst + total_len, 0,
                             (size_t)(bucket - total_len) * sizeof(uint16_t));
             }
-
             const uint16_t* vn = lc.v.data() + (size_t)g * bucket * head_dim;
-            std::memcpy(b->pv.b(), vn, (size_t)bucket * head_dim * sizeof(uint16_t));
+            std::memcpy(pv.b(), vn, (size_t)bucket * head_dim * sizeof(uint16_t));
+            if (!pv.rebind_b() || rknn_matmul_run(pv.ctx) < 0) return false;
 
-            if (!b->pv.rebind_b() || rknn_matmul_run(b->pv.ctx) < 0) {
-                disabled_ = true;
-                return false;
-            }
-
-            const uint16_t* C = b->pv.c();
-            for (int h = 0; h < group; ++h) {
-                const uint16_t* crow = C + (size_t)h * head_dim;
-                float* orow = out + (size_t)(g * group + h) * head_dim;
+            const uint16_t* Cout = pv.c();
+            for (int h = 0; h < head_count; ++h) {
+                const uint16_t* crow = Cout + (size_t)h * head_dim;
+                float* orow = out + out_off + (size_t)h * head_dim;
                 for (int d = 0; d < head_dim; ++d) {
                     orow[d] = f16_to_f32(crow[d]);
                 }
+            }
+            return true;
+        };
+
+        const bool use_multicore = multicore_mode_ >= 2 && b->workers >= 2;
+        if (use_multicore && b->mode == 3) {
+            // 3 核：每个 worker 负责所有 KV head 的一个 q-head 分片
+            worker_.start();
+            worker2_.start();
+            auto run_shard = [&](int idx) -> bool {
+                for (int g = 0; g < n_kv_heads; ++g) {
+                    if (!process_slice(idx, g, b->head_start[idx], b->head_count[idx])) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            bool ok1 = false, ok2 = false;
+            worker_.submit([&]() { ok1 = run_shard(1); });
+            worker2_.submit([&]() { ok2 = run_shard(2); });
+            const bool ok0 = run_shard(0);
+            worker_.wait();
+            worker2_.wait();
+            if (!ok0 || !ok1 || !ok2) {
+                disabled_ = true;
+                return false;
+            }
+            return true;
+        }
+        if (use_multicore && b->mode == 2) {
+            // 2 核：每个 worker 负责一个 KV head（要求 n_kv_heads == 2）
+            worker_.start();
+            bool ok1 = false;
+            worker_.submit([&]() { ok1 = process_slice(1, 1, 0, group); });
+            const bool ok0 = process_slice(0, 0, 0, group);
+            worker_.wait();
+            if (!ok0 || !ok1) {
+                disabled_ = true;
+                return false;
+            }
+            return true;
+        }
+
+        for (int g = 0; g < n_kv_heads; ++g) {
+            if (!process_slice(0, g, 0, group)) {
+                disabled_ = true;
+                return false;
             }
         }
         return true;
@@ -264,6 +493,8 @@ public:
     void reset() override { layers_.clear(); }
 
     void destroy() override {
+        worker_.stop();
+        worker2_.stop();
         for (auto& kv : buckets_) kv.second->release();
         buckets_.clear();
         layers_.clear();
@@ -273,7 +504,7 @@ public:
     }
 
 private:
-    Bucket* ensure_bucket(int bucket, int group, int head_dim) {
+    Bucket* ensure_bucket(int bucket, int group, int head_dim, int multicore_mode) {
         if (group != group_ || head_dim != head_dim_) {
             for (auto& kv : buckets_) kv.second->release();
             buckets_.clear();
@@ -285,7 +516,7 @@ private:
         if (it != buckets_.end()) return it->second.get();
 
         std::unique_ptr<Bucket> b(new Bucket());
-        if (!b->init(bucket, group, head_dim)) {
+        if (!b->init(bucket, group, head_dim, multicore_mode)) {
             std::fprintf(stderr,
                          "[attn-npu] bucket create failed M=%d K=%d N=%d\n",
                          group, head_dim, bucket);
@@ -357,6 +588,9 @@ private:
     int group_ = 0;
     int head_dim_ = 0;
     int min_len_ = 256;
+    int multicore_mode_ = 0;
+    AsyncWorker worker_;
+    AsyncWorker worker2_;
     bool disabled_ = false;
 };
 

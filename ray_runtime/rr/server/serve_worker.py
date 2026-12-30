@@ -20,7 +20,8 @@ def parse_args():
                         help="pc target: cpu/gpu/auto; rk3588 target: cpu/npu/auto/single/sharded")
     parser.add_argument("--mode", default="full", choices=["full", "distributed"])
     parser.add_argument("--pipeline-mode", default="centralized", choices=["centralized", "p2p"])
-    parser.add_argument("--num-stages", type=int, default=2)
+    parser.add_argument("--num-stages", type=int, default=0,
+                        help="中间 stage 数；0 = 两段式（head + tail，两板各一段）")
     parser.add_argument("--head-end", type=int, default=None,
                         help="覆盖切分：head 负责 [0, head_end) 层")
     parser.add_argument("--tail-begin", type=int, default=None,
@@ -49,6 +50,19 @@ def plan_split(model_dir: str, num_stages: int,
             f"{model_dir} 下没有可用的 config.json（num_hidden_layers 未知），"
             "无法决定切分；请补 config.json 或用 --head-end/--tail-begin 显式指定"
         )
+
+    if num_stages == 0:
+        # 两段式：head=[0, split)（含 embedding），tail=[split, num_layers)（含 final norm + lm_head）
+        split = head_end_override
+        if split is None:
+            split = int(plan.get("split") or 0) or (num_layers // 2)
+        if tail_begin_override is not None and tail_begin_override != split:
+            raise SystemExit(
+                f"两段式要求 head_end == tail_begin（当前 {split} != {tail_begin_override}）"
+            )
+        if not (0 < split < num_layers):
+            raise SystemExit(f"切分不合法：split={split} num_layers={num_layers}")
+        return split, [], split, num_layers
 
     head_end = head_end_override or int(plan.get("head_end") or 0)
     if head_end <= 0:
@@ -152,7 +166,12 @@ def main():
                 stage_ranges[i][1],
             )
             ray.get(stages[i].metadata.remote())
-        tail_actor_options = with_custom_resource(actor_options, args.tail_resource)
+        # 两段式（num_stages=0）时 tail 放到 board2 的 role_stage 资源上；
+        # 三段式保持原先 tail 在 board1（role_tail）的布局。
+        tail_resource = args.tail_resource
+        if args.num_stages == 0 and tail_resource in (None, "", "role_tail"):
+            tail_resource = args.stage_resource or tail_resource
+        tail_actor_options = with_custom_resource(actor_options, tail_resource)
         tail_actor_options["name"] = args.actor_name + "-tail"
         tail = TailWorkerActor.options(**tail_actor_options).remote(
             args.target,

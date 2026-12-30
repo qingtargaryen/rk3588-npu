@@ -42,7 +42,8 @@ def parse_args():
     parser.add_argument("--tokenizer", default=None,
                         help="默认取服务端 model_dir/tokenizer.json")
     parser.add_argument("--system", default=DEFAULT_SYSTEM)
-    parser.add_argument("--max-new-tokens", type=int, default=24)
+    parser.add_argument("--max-new-tokens", type=int, default=24,
+                        help="<=0 表示不限制，只靠 stop token 停止")
     parser.add_argument("--warmup", type=int, default=0,
                         help="先跑一次这么多个 token 的热身请求（结果不计入）")
     parser.add_argument("--temperature", type=float, default=0.0,
@@ -108,16 +109,34 @@ def summarize(result: dict) -> dict:
     steps = result["steps"]
     prefill, decode = steps[0], steps[1:]
     names = segment_names(prefill)
+    prefill_tokens = max(1, prefill["input_tokens"])
+    prefill_segments = {}
+    for name in names:
+        seg = get_segment(prefill, name)
+        prefill_segments[name] = {
+            "compute_ms_per_token": seg["compute_ms"] / prefill_tokens,
+            "rpc_ms_per_token": seg["rpc_ms"] / prefill_tokens,
+            "bytes": seg["bytes"],
+        }
+    # 双板通信：除 head（与 pipeline 同板）之外的远程段 rpc 总和（两段式就是 tail）
+    remote_names = [name for name in names if name != "head"]
+    prefill_comm_per_token = sum(
+        get_segment(prefill, name)["rpc_ms"] for name in remote_names) / prefill_tokens
     summary: dict = {
         "prefill": {
             "tokens": prefill["input_tokens"],
             "total_ms": prefill["total_ms"],
-            "per_token_ms": prefill["total_ms"] / max(1, prefill["input_tokens"]),
+            "per_token_ms": prefill["total_ms"] / prefill_tokens,
             "compute_ms": prefill["compute_total_ms"],
+            "compute_ms_per_token": prefill["compute_total_ms"] / prefill_tokens,
             "rpc_ms": prefill["rpc_total_ms"],
+            "comm_ms_per_token": prefill_comm_per_token,
+            "segments": prefill_segments,
         },
         "decode": {},
         "baseline_rtt_ms": result["baseline_rtt_ms"],
+        "segment_names": names,
+        "remote_names": remote_names,
     }
     if decode:
         count = len(decode)
@@ -136,12 +155,18 @@ def summarize(result: dict) -> dict:
             }
         summary["decode"] = {
             "tokens": count,
+            "total_ms": total,
             "avg_total_ms": total / count,
             "avg_compute_ms": compute / count,
             "avg_rpc_ms": rpc / count,
+            "comm_ms_per_token": sum(segments[name]["rpc_ms"] for name in remote_names),
             "tokens_per_s": (count * 1000.0 / total) if total > 0 else 0.0,
             "segments": segments,
         }
+    summary["total_ms"] = prefill["total_ms"] + (summary["decode"].get("total_ms", 0.0) or 0.0)
+    summary["total_tokens"] = summary["prefill"]["tokens"] + (summary["decode"].get("tokens", 0) or 0)
+    summary["avg_total_ms_per_token"] = (
+        summary["total_ms"] / summary["total_tokens"] if summary["total_tokens"] else 0.0)
     return summary
 
 
@@ -150,21 +175,27 @@ def print_summary(summary: dict, tokenizer: Tokenizer, output_ids: list[int]) ->
     print()
     print("=" * 72)
     print(f"输出：{tokenizer.decode(output_ids, skip_special_tokens=True)}")
+    print("输出 token ids: " + " ".join(str(x) for x in output_ids))
     print("-" * 72)
     print(f"prefill: {prefill['tokens']} token 共 {prefill['total_ms']:.1f} ms "
           f"(平均 {prefill['per_token_ms']:.1f} ms/token)")
-    print(f"        其中计算 {prefill['compute_ms']:.1f} ms, "
-          f"传输/调度 {prefill['rpc_ms']:.1f} ms")
+    print(f"        计算 {prefill['compute_ms_per_token']:.1f} ms/token, "
+          f"双板通信 {prefill['comm_ms_per_token']:.1f} ms/token")
+    for name, seg in prefill["segments"].items():
+        print(f"          {name:<8} 计算 {seg['compute_ms_per_token']:.1f} ms/token, "
+              f"传输 {seg['rpc_ms_per_token']:.1f} ms/token, 载荷 {seg['bytes']:.0f} B")
     decode = summary.get("decode") or {}
     if decode:
-        print(f"decode : {decode['tokens']} token")
-        print(f"        平均每 token 总计   {decode['avg_total_ms']:.1f} ms  "
+        print(f"decode : {decode['tokens']} token 共 {decode['total_ms']:.1f} ms "
+              f"(平均 {decode['avg_total_ms']:.1f} ms/token)")
+        print(f"        计算 {decode['avg_compute_ms']:.1f} ms/token, "
+              f"双板通信 {decode['comm_ms_per_token']:.1f} ms/token "
               f"(吞吐 {decode['tokens_per_s']:.2f} tok/s)")
-        print(f"        ├ 计算             {decode['avg_compute_ms']:.1f} ms")
-        print(f"        └ 传输/调度        {decode['avg_rpc_ms']:.1f} ms")
         for name, seg in decode["segments"].items():
-            print(f"          {name:<8} 计算 {seg['compute_ms']:.1f} ms, "
-                  f"传输 {seg['rpc_ms']:.1f} ms, 载荷 {seg['bytes']:.0f} B")
+            print(f"          {name:<8} 计算 {seg['compute_ms']:.1f} ms/token, "
+                  f"传输 {seg['rpc_ms']:.1f} ms/token, 载荷 {seg['bytes']:.0f} B")
+    print(f"总耗时 : {summary['total_ms']:.1f} ms "
+          f"({summary['total_tokens']} token, 平均 {summary['avg_total_ms_per_token']:.1f} ms/token)")
     baseline = summary["baseline_rtt_ms"]
     line = ", ".join(f"{name} {value:.2f}" for name, value in baseline.items())
     print(f"RPC 基线（空调用往返）: {line} ms")
@@ -212,7 +243,9 @@ def main() -> None:
     print_steps(result["steps"])
     summary = summarize(result)
     print_summary(summary, tokenizer, result["output_ids"])
-    print(f"客户端观察总耗时 {client_ms:.1f} ms")
+    print(f"客户端观察总耗时 {client_ms:.1f} ms "
+          f"(平均 {client_ms / summary['total_tokens']:.1f} ms/token)"
+          if summary["total_tokens"] else f"客户端观察总耗时 {client_ms:.1f} ms")
 
     if args.json:
         print(json.dumps({"summary": summary, "steps": result["steps"]},

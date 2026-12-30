@@ -28,6 +28,7 @@ set(OPS_SOURCES
     src/ops/op_linear.cpp
     src/ops/op_attention_npu.cpp
     src/ops/op_rope_npu.cpp
+    src/ops/op_qkv_rope_rknn.cpp
 )
 
 set(BACKEND_SOURCES
@@ -118,13 +119,37 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
         -O3 -ffast-math -march=armv8.2-a+fp16)
 endif()
 
+# ---------- 工具：验证 QKV+bias+RoPE 的 RKNN 编译子图 ----------
+add_executable(probe_qkv_rope_rknn
+    src/tools/probe_qkv_rope_rknn.cpp
+    src/ops/op_qkv_rope_rknn.cpp
+)
+target_include_directories(probe_qkv_rope_rknn PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../core/include
+    ${RKNN_INC}
+    ${FP16_INC}
+)
+if(NOT TARGET core_common)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../core ${CMAKE_CURRENT_BINARY_DIR}/core_build)
+endif()
+if(BUILD_WITH_RKNN)
+    target_link_directories(probe_qkv_rope_rknn PRIVATE ${RKNN_LIB})
+    target_link_libraries(probe_qkv_rope_rknn PRIVATE core_common rknnrt m pthread)
+else()
+    target_link_libraries(probe_qkv_rope_rknn PRIVATE core_common m pthread)
+endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+    target_compile_options(probe_qkv_rope_rknn PRIVATE
+        -O3 -ffast-math -march=armv8.2-a+fp16)
+endif()
+
 # ---------- install ----------
 if(BUILD_WORKER_APPS)
     install(TARGETS qwen2_demo qwen2_chat
             DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}/install)
 endif()
 
-install(TARGETS probe_matmul_w8 probe_attention_npu
+install(TARGETS probe_matmul_w8 probe_attention_npu probe_qkv_rope_rknn
         DESTINATION ${CMAKE_CURRENT_SOURCE_DIR}/install)
 
 if(BUILD_WITH_RKNN)
